@@ -1,0 +1,20 @@
+[application]
+
+[web.app]
+
+# HTML title tag content
+title = "收藏夹工作台"
+
+[web.resource]
+
+# Additional CSS style files
+style = []
+
+# Additional JavaScript files
+script = []
+
+[web.resource.dev]
+
+# JavaScript code file
+# serve: [dev-server] only
+script = []
