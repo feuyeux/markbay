@@ -129,7 +129,9 @@ fn ignored_webview_pids(system: &System) -> HashSet<Pid> {
             let mut grew = false;
             for (pid, process) in system.processes() {
                 if !ignored.contains(pid)
-                    && process.parent().is_some_and(|parent| ignored.contains(&parent))
+                    && process
+                        .parent()
+                        .is_some_and(|parent| ignored.contains(&parent))
                 {
                     ignored.insert(*pid);
                     grew = true;
@@ -143,7 +145,12 @@ fn ignored_webview_pids(system: &System) -> HashSet<Pid> {
     ignored
 }
 
-fn process_matches_either(browser: Browser, name: &str, exe: Option<&Path>, cmdline: &[OsString]) -> bool {
+fn process_matches_either(
+    browser: Browser,
+    name: &str,
+    exe: Option<&Path>,
+    cmdline: &[OsString],
+) -> bool {
     let cmd_exe = cmdline.first().map(Path::new);
     process_matches(browser, name, exe)
         || cmd_exe.is_some_and(|cmd_exe| process_matches(browser, name, Some(cmd_exe)))
@@ -239,9 +246,11 @@ fn collect_browser_pids(system: &System, browser: Browser) -> Vec<Pid> {
 }
 
 fn is_type_child(cmdline: &[OsString]) -> bool {
-    cmdline
-        .iter()
-        .any(|arg| arg.to_string_lossy().to_ascii_lowercase().starts_with("--type="))
+    cmdline.iter().any(|arg| {
+        arg.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("--type=")
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -297,7 +306,9 @@ fn request_graceful_quit(system: &System, browser: Browser, pids: &[Pid]) {
         if !process_still_belongs_to_browser(system, &ignored, *pid, browser) {
             continue;
         }
-        let Some(process) = system.process(*pid) else { continue };
+        let Some(process) = system.process(*pid) else {
+            continue;
+        };
         if is_type_child(process.cmd()) {
             continue;
         }
@@ -321,7 +332,9 @@ fn force_quit(system: &System, browser: Browser, pids: &[Pid]) {
         if !process_still_belongs_to_browser(system, &ignored, *pid, browser) {
             continue;
         }
-        let Some(process) = system.process(*pid) else { continue };
+        let Some(process) = system.process(*pid) else {
+            continue;
+        };
         #[cfg(target_os = "windows")]
         {
             let _ = process;
@@ -381,7 +394,10 @@ pub fn quit_browser(browser: Browser) -> Result<String, String> {
     }
 
     if remaining.is_empty() {
-        Ok(format!("{} 已完全退出，现在可以保存书签了。", browser.label()))
+        Ok(format!(
+            "{} 已完全退出，现在可以保存书签了。",
+            browser.label()
+        ))
     } else {
         Err(format!(
             "已请求退出 {}，但仍有 {} 个进程未退出（PID {:?}）。请再次点击退出或手动结束后台任务。",
@@ -499,8 +515,13 @@ mod tests {
         assert!(!is_browser_session_process(
             Browser::Edge,
             "msedge.exe",
-            Some(Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
-            &args(&[r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "--no-startup-window"]),
+            Some(Path::new(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+            )),
+            &args(&[
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                "--no-startup-window"
+            ]),
         ));
         assert!(!is_browser_session_process(
             Browser::Edge,
@@ -533,16 +554,25 @@ mod tests {
         assert!(is_browser_session_process(
             Browser::Edge,
             "msedge.exe",
-            Some(Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
+            Some(Path::new(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+            )),
             &args(&["msedge.exe", "--profile-directory=Default"]),
         ));
         assert!(is_browser_session_process(
             Browser::Chrome,
             "chrome.exe",
-            Some(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+            Some(Path::new(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            )),
             &args(&["chrome.exe"]),
         ));
-        assert!(is_browser_session_process(Browser::Chrome, "Google Chrome", None, &args(&["Google Chrome"])));
+        assert!(is_browser_session_process(
+            Browser::Chrome,
+            "Google Chrome",
+            None,
+            &args(&["Google Chrome"])
+        ));
         assert!(!is_browser_session_process(
             Browser::Chrome,
             "Google Chrome Helper (Renderer)",

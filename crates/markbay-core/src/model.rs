@@ -66,7 +66,12 @@ pub struct BookmarkNode {
 }
 
 impl BookmarkNode {
-    pub fn folder(id: impl Into<String>, guid: impl Into<String>, name: impl Into<String>, children: Vec<BookmarkNode>) -> Self {
+    pub fn folder(
+        id: impl Into<String>,
+        guid: impl Into<String>,
+        name: impl Into<String>,
+        children: Vec<BookmarkNode>,
+    ) -> Self {
         Self {
             id: id.into(),
             guid: guid.into(),
@@ -81,7 +86,12 @@ impl BookmarkNode {
         }
     }
 
-    pub fn link(id: impl Into<String>, guid: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
+    pub fn link(
+        id: impl Into<String>,
+        guid: impl Into<String>,
+        name: impl Into<String>,
+        url: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             guid: guid.into(),
@@ -178,4 +188,3 @@ impl BookmarksFile {
         self.roots_in_order().iter().map(|n| n.link_count()).sum()
     }
 }
-

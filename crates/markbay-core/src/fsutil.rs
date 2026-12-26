@@ -151,10 +151,7 @@ pub fn default_backup_dir() -> PathBuf {
 ///
 /// Empty/whitespace environment values are ignored. If nothing is available
 /// the OS temp directory is the last resort.
-pub fn local_data_dir_for(
-    platform: Platform,
-    env: impl Fn(&str) -> Option<OsString>,
-) -> PathBuf {
+pub fn local_data_dir_for(platform: Platform, env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     let base = match platform {
         Platform::Windows => env_nonempty(&env, "LOCALAPPDATA")
             .map(PathBuf::from)
@@ -198,12 +195,8 @@ fn env_nonempty(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<Os
 /// The source is only read, never modified or deleted. See the module docs for
 /// the exact on-disk layout. Errors leave no incomplete backup directory.
 pub fn backup_bookmarks(source: &Path, backup_root: &Path) -> io::Result<BackupInfo> {
-    let metadata = fs::metadata(source).map_err(|err| {
-        io_context(
-            err,
-            format!("无法读取书签文件 {}", source.display()),
-        )
-    })?;
+    let metadata = fs::metadata(source)
+        .map_err(|err| io_context(err, format!("无法读取书签文件 {}", source.display())))?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -215,6 +208,20 @@ pub fn backup_bookmarks(source: &Path, backup_root: &Path) -> io::Result<BackupI
     let bytes = fs::read(source)
         .map_err(|err| io_context(err, format!("无法读取书签文件 {}", source.display())))?;
 
+    backup_bytes(source, backup_root, &bytes, sha256_hex(&bytes))
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Snapshot exactly the version validated by the caller.
+pub(crate) fn backup_bytes(
+    source: &Path,
+    backup_root: &Path,
+    bytes: &[u8],
+    sha256: String,
+) -> io::Result<BackupInfo> {
     fs::create_dir_all(backup_root)
         .map_err(|err| io_context(err, format!("无法创建备份目录 {}", backup_root.display())))?;
 
@@ -224,7 +231,6 @@ pub fn backup_bookmarks(source: &Path, backup_root: &Path) -> io::Result<BackupI
     let timestamp_part = now.compact();
     let source_path = source.to_string_lossy().into_owned();
     let byte_len = bytes.len() as u64;
-    let sha256 = hex::encode(Sha256::digest(&bytes));
 
     let mut last_collision: Option<io::Error> = None;
     for _ in 0..8 {
@@ -267,7 +273,7 @@ pub fn backup_bookmarks(source: &Path, backup_root: &Path) -> io::Result<BackupI
         };
 
         let write_result: io::Result<()> = (|| {
-            write_new_synced(&snapshot_path, &bytes)?;
+            write_new_synced(&snapshot_path, bytes)?;
             // Manifest appears atomically: a crash cannot leave half a JSON
             // file that would make the backup look valid.
             atomic_write(&manifest_path, &manifest_bytes)?;
@@ -380,14 +386,32 @@ fn read_backup(backup_dir: &Path, id: &str) -> Option<BackupInfo> {
     })
 }
 
+/// Re-read the manifest at restore time so a stale listing cannot bypass validation.
+pub(crate) fn verified_snapshot(info: &BackupInfo) -> io::Result<Vec<u8>> {
+    let manifest: BackupManifest = serde_json::from_slice(&fs::read(&info.manifest_path)?)?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "备份清单与快照不一致");
+    if manifest.schema != MANIFEST_SCHEMA
+        || manifest.id != info.id
+        || Path::new(&manifest.source_path) != info.source_path
+        || !is_safe_file_name(&manifest.snapshot_file)
+        || info.manifest_path.with_file_name(&manifest.snapshot_file) != info.backup_path
+        || manifest.byte_len != info.byte_len
+    {
+        return Err(invalid());
+    }
+    let bytes = fs::read(&info.backup_path)?;
+    if bytes.len() as u64 != manifest.byte_len || sha256_hex(&bytes) != manifest.sha256 {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
 /// Snapshot filename inside the backup directory: preserve the source's
 /// basename (normally `Bookmarks`) unless it collides with `manifest.json` or
 /// is not a plain file name.
 fn snapshot_file_name(source: &Path) -> String {
     match source.file_name().and_then(|name| name.to_str()) {
-        Some(name)
-            if is_safe_file_name(name) && !name.eq_ignore_ascii_case(MANIFEST_FILE_NAME) =>
-        {
+        Some(name) if is_safe_file_name(name) && !name.eq_ignore_ascii_case(MANIFEST_FILE_NAME) => {
             name.to_string()
         }
         _ => FALLBACK_SNAPSHOT_FILE_NAME.to_string(),
@@ -421,6 +445,14 @@ fn is_safe_file_name(name: &str) -> bool {
 /// original destination is untouched and the temp file is removed. The parent
 /// directory must already exist.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_checked(path, bytes, || Ok(()))
+}
+
+pub(crate) fn atomic_write_checked(
+    path: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if path.file_name().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -467,12 +499,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Close the handle before renaming/replacing (required on Windows).
         drop(file);
 
-        fs::rename(&temp_path, path).map_err(|err| {
-            io_context(
-                err,
-                format!("无法用临时文件替换目标 {}", path.display()),
-            )
-        })?;
+        before_replace()?;
+        fs::rename(&temp_path, path)
+            .map_err(|err| io_context(err, format!("无法用临时文件替换目标 {}", path.display())))?;
         Ok(())
     })();
 

@@ -19,7 +19,9 @@ use markbay_core::fsutil::{
     atomic_write, backup_bookmarks, default_backup_dir, default_data_dir, list_backups,
     local_data_dir_for, BackupInfo, APP_DIR_NAME, BACKUPS_DIR_NAME,
 };
-use markbay_core::guard::{browser_running, is_embedded_webview_host, process_matches, BrowserRunning};
+use markbay_core::guard::{
+    browser_running, is_embedded_webview_host, process_matches, BrowserRunning,
+};
 use markbay_core::model::Browser;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -52,12 +54,7 @@ fn write_local_state(root: &Path, value: &Value) {
     .unwrap();
 }
 
-fn make_profile(
-    root: &Path,
-    dir_name: &str,
-    bookmarks: Option<&[u8]>,
-    preferences: Option<Value>,
-) {
+fn make_profile(root: &Path, dir_name: &str, bookmarks: Option<&[u8]>, preferences: Option<Value>) {
     let profile = root.join(dir_name);
     fs::create_dir_all(&profile).unwrap();
     if let Some(bytes) = bookmarks {
@@ -195,10 +192,7 @@ fn browser_roots_map_windows_macos_linux_and_overrides() {
     );
     let xdg = browser_roots_for(
         Platform::Linux,
-        lookup(&[
-            ("HOME", "/home/ada"),
-            ("XDG_CONFIG_HOME", "/data/config"),
-        ]),
+        lookup(&[("HOME", "/home/ada"), ("XDG_CONFIG_HOME", "/data/config")]),
     );
     assert_eq!(
         xdg.chrome,
@@ -208,7 +202,9 @@ fn browser_roots_map_windows_macos_linux_and_overrides() {
         xdg.edge,
         Some(Path::new("/data/config").join("microsoft-edge"))
     );
-    assert!(browser_roots_for(Platform::Linux, lookup(&[])).chrome.is_none());
+    assert!(browser_roots_for(Platform::Linux, lookup(&[]))
+        .chrome
+        .is_none());
 
     // Env overrides win on every platform; empty/whitespace values are ignored.
     let overridden = browser_roots_for(
@@ -561,7 +557,10 @@ fn preferences_fallback_without_local_state() {
     assert!(default.signed_in);
     assert!(default.has_bookmarks);
     assert_eq!(default.last_active, 0.0);
-    assert_eq!(default.bookmarks_path, default.profile_dir.join("Bookmarks"));
+    assert_eq!(
+        default.bookmarks_path,
+        default.profile_dir.join("Bookmarks")
+    );
 
     let local = account(&discovery, "chrome:Profile 1");
     assert_eq!(local.profile_name, "本地资料");
@@ -592,7 +591,11 @@ fn preferences_fallback_without_local_state() {
     assert!(multi_entry.signed_in);
     assert!(!multi_entry.has_bookmarks);
 
-    for excluded in ["chrome:Guest Profile", "chrome:System Profile", "chrome:Crashpad"] {
+    for excluded in [
+        "chrome:Guest Profile",
+        "chrome:System Profile",
+        "chrome:Crashpad",
+    ] {
         assert!(!account_ids(&discovery).contains(&excluded));
     }
     assert_eq!(discovery.accounts.len(), 5);
@@ -826,10 +829,7 @@ fn invalid_info_cache_shape_warns_but_still_scans_disk() {
     assert_eq!(discovery.accounts.len(), 1);
     assert_eq!(discovery.accounts[0].id, "chrome:Default");
     assert!(
-        discovery
-            .warnings
-            .iter()
-            .any(|w| w.contains("info_cache")),
+        discovery.warnings.iter().any(|w| w.contains("info_cache")),
         "{:?}",
         discovery.warnings
     );
@@ -914,7 +914,11 @@ fn guard_matches_windows_chrome_and_edge_processes() {
         Some(Path::new(CHROME_WIN))
     ));
     assert!(process_matches(Browser::Chrome, "CHROME.EXE", None));
-    assert!(process_matches(Browser::Chrome, "", Some(Path::new(CHROME_WIN))));
+    assert!(process_matches(
+        Browser::Chrome,
+        "",
+        Some(Path::new(CHROME_WIN))
+    ));
     assert!(process_matches(
         Browser::Chrome,
         "chrome.exe",
@@ -928,11 +932,7 @@ fn guard_matches_windows_chrome_and_edge_processes() {
         ))
     ));
     assert!(process_matches(Browser::Chrome, "\"chrome.exe\"", None));
-    assert!(process_matches(
-        Browser::Chrome,
-        CHROME_WIN,
-        None
-    ));
+    assert!(process_matches(Browser::Chrome, CHROME_WIN, None));
 
     // Edge: msedge.exe only — never the WebView2 runtime or Edge launchers.
     assert!(process_matches(
@@ -941,7 +941,11 @@ fn guard_matches_windows_chrome_and_edge_processes() {
         Some(Path::new(EDGE_WIN))
     ));
     assert!(process_matches(Browser::Edge, "MSEDGE.EXE", None));
-    assert!(process_matches(Browser::Edge, "", Some(Path::new(EDGE_WIN))));
+    assert!(process_matches(
+        Browser::Edge,
+        "",
+        Some(Path::new(EDGE_WIN))
+    ));
     assert!(!process_matches(
         Browser::Edge,
         "msedgewebview2.exe",
@@ -972,11 +976,7 @@ fn guard_matches_windows_chrome_and_edge_processes() {
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge_pwa_launcher.exe"
         ))
     ));
-    assert!(!process_matches(
-        Browser::Edge,
-        "msedge_update.exe",
-        None
-    ));
+    assert!(!process_matches(Browser::Edge, "msedge_update.exe", None));
     assert!(!process_matches(
         Browser::Edge,
         "Microsoft Edge WebView Helper",
@@ -999,14 +999,22 @@ fn guard_matches_windows_chrome_and_edge_processes() {
         "notepad.exe",
         Some(Path::new(r"C:\Windows\System32\notepad.exe"))
     ));
-    assert!(!process_matches(Browser::Chrome, "chrome_installer.exe", None));
+    assert!(!process_matches(
+        Browser::Chrome,
+        "chrome_installer.exe",
+        None
+    ));
     assert!(!process_matches(Browser::Chrome, "chrome_proxy.exe", None));
     assert!(!process_matches(
         Browser::Chrome,
         "chromium.exe",
         Some(Path::new(r"C:\Chromium\Application\chromium.exe"))
     ));
-    assert!(!process_matches(Browser::Edge, "Microsoft Edge WebView2", None));
+    assert!(!process_matches(
+        Browser::Edge,
+        "Microsoft Edge WebView2",
+        None
+    ));
 }
 
 const CHROME_MAC: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -1020,7 +1028,11 @@ const EDGE_CRASHPAD_MAC: &str = "/Applications/Microsoft Edge.app/Contents/Frame
 fn guard_matches_macos_chrome_and_edge_processes() {
     // Chrome main app + helpers (Renderer/GPU/...), crashpad, truncated names.
     assert!(process_matches(Browser::Chrome, "Google Chrome", None));
-    assert!(process_matches(Browser::Chrome, "", Some(Path::new(CHROME_MAC))));
+    assert!(process_matches(
+        Browser::Chrome,
+        "",
+        Some(Path::new(CHROME_MAC))
+    ));
     assert!(process_matches(
         Browser::Chrome,
         "Google Chrome Helper (Renderer)",
@@ -1031,7 +1043,11 @@ fn guard_matches_macos_chrome_and_edge_processes() {
         "Google Chrome Helper (GPU)",
         None
     ));
-    assert!(process_matches(Browser::Chrome, "Google Chrome Helper", None));
+    assert!(process_matches(
+        Browser::Chrome,
+        "Google Chrome Helper",
+        None
+    ));
     assert!(process_matches(
         Browser::Chrome,
         "",
@@ -1053,7 +1069,11 @@ fn guard_matches_macos_chrome_and_edge_processes() {
 
     // Edge main app + helpers + crashpad.
     assert!(process_matches(Browser::Edge, "Microsoft Edge", None));
-    assert!(process_matches(Browser::Edge, "", Some(Path::new(EDGE_MAC))));
+    assert!(process_matches(
+        Browser::Edge,
+        "",
+        Some(Path::new(EDGE_MAC))
+    ));
     assert!(process_matches(
         Browser::Edge,
         "Microsoft Edge Helper (Renderer)",
@@ -1123,7 +1143,11 @@ const EDGE_CRASHPAD_LINUX: &str = "/opt/microsoft/msedge/msedge_crashpad_handler
 fn guard_matches_linux_chrome_and_edge_processes() {
     // Chrome: main process, crashpad handler, truncated 15-char name, exe path.
     assert!(process_matches(Browser::Chrome, "chrome", None));
-    assert!(process_matches(Browser::Chrome, "", Some(Path::new(CHROME_LINUX))));
+    assert!(process_matches(
+        Browser::Chrome,
+        "",
+        Some(Path::new(CHROME_LINUX))
+    ));
     assert!(process_matches(
         Browser::Chrome,
         "chrome_crashpad_handler",
@@ -1139,7 +1163,11 @@ fn guard_matches_linux_chrome_and_edge_processes() {
 
     // Edge: msedge + handler; WebView is excluded.
     assert!(process_matches(Browser::Edge, "msedge", None));
-    assert!(process_matches(Browser::Edge, "", Some(Path::new(EDGE_LINUX))));
+    assert!(process_matches(
+        Browser::Edge,
+        "",
+        Some(Path::new(EDGE_LINUX))
+    ));
     assert!(process_matches(
         Browser::Edge,
         "msedge_crashpad_handler",
@@ -1150,11 +1178,7 @@ fn guard_matches_linux_chrome_and_edge_processes() {
         "msedge_crashpad_handler",
         Some(Path::new(EDGE_CRASHPAD_LINUX))
     ));
-    assert!(process_matches(
-        Browser::Edge,
-        "msedge_crashpad",
-        None
-    ));
+    assert!(process_matches(Browser::Edge, "msedge_crashpad", None));
     assert!(process_matches(Browser::Edge, EDGE_LINUX, None));
     assert!(!process_matches(Browser::Edge, "msedgewebview2", None));
     assert!(!process_matches(
@@ -1259,7 +1283,10 @@ fn default_data_dir_is_local_non_roaming_app_data() {
         } else if let Some(home) = home {
             assert_eq!(
                 dir,
-                PathBuf::from(home).join(".local").join("share").join(APP_DIR_NAME)
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join(APP_DIR_NAME)
             );
         } else {
             assert!(normalized.ends_with("/markbay"));
@@ -1396,7 +1423,12 @@ fn backup_copies_exact_bytes_and_writes_manifest() {
     let parts: Vec<&str> = info.id.split('-').collect();
     assert_eq!(parts.len(), 4, "unexpected backup id {}", info.id);
     assert_eq!(
-        [parts[0].len(), parts[1].len(), parts[2].len(), parts[3].len()],
+        [
+            parts[0].len(),
+            parts[1].len(),
+            parts[2].len(),
+            parts[3].len()
+        ],
         [8, 6, 3, 8]
     );
     assert!(parts[..3]
@@ -1425,10 +1457,7 @@ fn backup_copies_exact_bytes_and_writes_manifest() {
     assert_eq!(manifest["source_path"], source.to_string_lossy().as_ref());
     assert_eq!(manifest["snapshot_file"], "Bookmarks");
     assert_eq!(manifest["byte_len"], original.len() as u64);
-    assert_eq!(
-        manifest["sha256"],
-        hex::encode(Sha256::digest(&original))
-    );
+    assert_eq!(manifest["sha256"], hex::encode(Sha256::digest(&original)));
 
     // list_backups round-trips and returns the same snapshot metadata.
     let listed = list_backups(&backup_root).unwrap();
@@ -1437,7 +1466,9 @@ fn backup_copies_exact_bytes_and_writes_manifest() {
     assert_eq!(listed[0].manifest_path, info.manifest_path);
 
     // Missing backup root = no backups yet.
-    assert!(list_backups(&tmp.path().join("never-created")).unwrap().is_empty());
+    assert!(list_backups(&tmp.path().join("never-created"))
+        .unwrap()
+        .is_empty());
     // A file where the backup root is expected is an error, not silence.
     let file_root = tmp.path().join("backup-root-is-a-file");
     fs::write(&file_root, b"x").unwrap();
@@ -1745,10 +1776,14 @@ fn embedded_edge_webview_host_is_not_the_edge_browser() {
     .map(OsString::from);
     assert!(is_embedded_webview_host(&embedded));
 
-    let renderer = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "--type=renderer"]
-        .map(OsString::from);
+    let renderer = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "--type=renderer",
+    ]
+    .map(OsString::from);
     assert!(!is_embedded_webview_host(&renderer));
-    let main = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"].map(OsString::from);
+    let main =
+        [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"].map(OsString::from);
     assert!(!is_embedded_webview_host(&main));
 
     // The pure name/path matcher still treats msedge.exe as Edge. The exclusion
@@ -1757,7 +1792,9 @@ fn embedded_edge_webview_host_is_not_the_edge_browser() {
     assert!(process_matches(
         Browser::Edge,
         "msedge.exe",
-        Some(Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"))
+        Some(Path::new(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        ))
     ));
 }
 
@@ -1769,11 +1806,19 @@ fn account_bookmarks_preferred_over_local_bookmarks() {
 
     // Account-only profile: no local Bookmarks, only AccountBookmarks.
     make_profile(&chrome_root, "Profile 1", None, None);
-    fs::write(chrome_root.join("Profile 1").join("AccountBookmarks"), b"account-only").unwrap();
+    fs::write(
+        chrome_root.join("Profile 1").join("AccountBookmarks"),
+        b"account-only",
+    )
+    .unwrap();
 
     // Both files present: AccountBookmarks is the active account tree.
     make_profile(&chrome_root, "Profile 2", Some(b"local"), None);
-    fs::write(chrome_root.join("Profile 2").join("AccountBookmarks"), b"account").unwrap();
+    fs::write(
+        chrome_root.join("Profile 2").join("AccountBookmarks"),
+        b"account",
+    )
+    .unwrap();
 
     // Edge local profile with Bookmarks only keeps Bookmarks.
     make_profile(&edge_root, "Default", Some(b"edge-local"), None);
@@ -1784,14 +1829,23 @@ fn account_bookmarks_preferred_over_local_bookmarks() {
     });
 
     let p1 = account(&discovery, "chrome:Profile 1");
-    assert_eq!(p1.bookmarks_path, chrome_root.join("Profile 1").join("AccountBookmarks"));
+    assert_eq!(
+        p1.bookmarks_path,
+        chrome_root.join("Profile 1").join("AccountBookmarks")
+    );
     assert!(p1.has_bookmarks);
 
     let p2 = account(&discovery, "chrome:Profile 2");
-    assert_eq!(p2.bookmarks_path, chrome_root.join("Profile 2").join("AccountBookmarks"));
+    assert_eq!(
+        p2.bookmarks_path,
+        chrome_root.join("Profile 2").join("AccountBookmarks")
+    );
     assert!(p2.has_bookmarks);
 
     let edge_default = account(&discovery, "edge:Default");
-    assert_eq!(edge_default.bookmarks_path, edge_root.join("Default").join("Bookmarks"));
+    assert_eq!(
+        edge_default.bookmarks_path,
+        edge_root.join("Default").join("Bookmarks")
+    );
     assert!(edge_default.has_bookmarks);
 }

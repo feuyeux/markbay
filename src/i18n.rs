@@ -60,13 +60,7 @@ impl Lang {
     }
 
     pub fn doc_title(self) -> &'static str {
-        match self {
-            Lang::Zh => "收藏夹工作台",
-            Lang::En => "Bookmark Workbench",
-            Lang::Fr => "Atelier de favoris",
-            Lang::Ru => "Рабочий стол закладок",
-            Lang::Ja => "ブックマークワークベンチ",
-        }
+        "MarkBay"
     }
 
     pub fn save_btn_label(self, changed: usize, dirty: usize) -> String {
@@ -366,11 +360,21 @@ impl Lang {
     pub fn saved_summary_sub(self, total_items: usize, ok: usize, all_ok: bool) -> String {
         if all_ok {
             match self {
-                Lang::Zh => format!("共 {total_items} 项更改已校验写回，现在可以重新打开浏览器了。"),
-                Lang::En => format!("{total_items} change(s) verified and written. You may reopen your browser."),
-                Lang::Fr => format!("{total_items} modification(s) vérifiée(s). Vous pouvez rouvrir le navigateur."),
-                Lang::Ru => format!("Проверено и записано изменений: {total_items}. Можно открыть браузер."),
-                Lang::Ja => format!("{total_items} 件の変更を検証し書き戻しました。ブラウザを再起動できます。"),
+                Lang::Zh => {
+                    format!("共 {total_items} 项更改已校验写回，现在可以重新打开浏览器了。")
+                }
+                Lang::En => format!(
+                    "{total_items} change(s) verified and written. You may reopen your browser."
+                ),
+                Lang::Fr => format!(
+                    "{total_items} modification(s) vérifiée(s). Vous pouvez rouvrir le navigateur."
+                ),
+                Lang::Ru => {
+                    format!("Проверено и записано изменений: {total_items}. Можно открыть браузер.")
+                }
+                Lang::Ja => format!(
+                    "{total_items} 件の変更を検証し書き戻しました。ブラウザを再起動できます。"
+                ),
             }
         } else if ok == 0 {
             match self {
@@ -723,7 +727,7 @@ static ZH: UiText = UiText {
     copy_modal_sub: "一次性复制到多个 Chrome / Edge 账号；仅新增，不覆盖或同步已有内容。",
     copy_pick_target: "请选择目标账号",
     copy_filter_placeholder: "筛选目标账号…",
-    copy_note: "目标文件夹及子目录内已有相同网址会自动跳过；复制先进入草稿，可 Ctrl+Z 一步撤销。",
+    copy_note: "跳过目标目录及子目录已有的网址，同批重复网址只复制第一条。可用 Ctrl+Z 一步撤销。",
     copy_noop: "无需新增（已全部存在）",
     copy_unchecked_hint: "勾选后预览预计新增与跳过重复数量",
     copy_invalid_folder: "目标文件夹无效，请重新选择",
@@ -864,7 +868,7 @@ static EN: UiText = UiText {
     copy_modal_sub: "Copy once to multiple Chrome / Edge accounts; adds only, never syncs or overwrites.",
     copy_pick_target: "Select target accounts",
     copy_filter_placeholder: "Filter target accounts…",
-    copy_note: "Matching URLs in the target folder subtree are skipped. Drafted in one undo step (Ctrl+Z).",
+    copy_note: "Skip URLs in the target subtree and keep only the first copy of each new URL. Undo with Ctrl+Z.",
     copy_noop: "Nothing to add (all exist)",
     copy_unchecked_hint: "Check to preview added / skipped counts",
     copy_invalid_folder: "Invalid target folder; choose another",
@@ -1005,7 +1009,7 @@ static FR: UiText = UiText {
     copy_modal_sub: "Copie unique vers plusieurs comptes Chrome / Edge sans écraser l'existant.",
     copy_pick_target: "Choisir les comptes cibles",
     copy_filter_placeholder: "Filtrer les comptes cibles…",
-    copy_note: "Les URL déjà présentes dans le dossier cible sont ignorées. Annulable en un Ctrl+Z.",
+    copy_note: "Les doublons dans la destination et dans le lot sont ignorés. Annuler avec Ctrl+Z.",
     copy_noop: "Rien à ajouter (tout existe déjà)",
     copy_unchecked_hint: "Cocher pour prévisualiser",
     copy_invalid_folder: "Dossier cible invalide",

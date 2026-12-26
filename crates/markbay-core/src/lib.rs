@@ -20,4 +20,3 @@ pub mod ops;
 pub mod service;
 
 pub use model::{BookmarkNode, BookmarkRoots, BookmarksFile, Browser, NodeKind};
-

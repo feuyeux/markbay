@@ -5,8 +5,8 @@
    ========================================================================== */
 
 :root {
-  --rail-w: 112px;
-  --sidebar-w: 224px;
+  --rail-w: 168px;
+  --sidebar-w: 260px;
 }
 
 :root,
@@ -531,8 +531,8 @@ mark.hl {
 
 /* ---------- left loaded-account rail ---------- */
 .account-rail {
-  width: var(--rail-w, 112px);
-  flex: 0 0 var(--rail-w, 112px);
+  width: var(--rail-w, 168px);
+  flex: 0 0 var(--rail-w, 168px);
   min-height: 0;
   background: var(--rail-bg);
   border-right: 1px solid var(--border);
@@ -576,38 +576,44 @@ body.is-col-resizing * {
 }
 
 .rail-filter-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-bottom: 9px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding-bottom: 10px;
   margin-bottom: 6px;
   border-bottom: 1px solid var(--border);
 }
-.rail-seg-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-}
 .rail-seg-btn {
   position: relative;
-  height: 26px;
-  border-radius: 7px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
   transition: background 0.13s ease, color 0.13s ease, border-color 0.13s ease;
 }
-.rail-seg-btn:hover { background: var(--surface-hover); color: var(--ink); }
+.rail-seg-btn:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
 .rail-seg-btn.active {
   background: var(--surface-elevated);
   color: var(--ink);
   border-color: var(--border);
   box-shadow: var(--shadow-sm);
+}
+.rail-seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.rail-seg-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rail-mini-dot {
   position: absolute;
@@ -628,17 +634,6 @@ body.is-col-resizing * {
   padding: 2px 0;
 }
 .rail-scroll::-webkit-scrollbar { display: none; }
-
-.rail-group-label {
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  color: var(--faint);
-  text-align: center;
-  padding: 8px 0 3px;
-  user-select: none;
-}
-.rail-group-label:first-child { padding-top: 2px; }
 
 .rail-item {
   position: relative;
@@ -759,9 +754,10 @@ body.is-col-resizing * {
 
 .rail-footer {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  justify-content: center;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   padding-top: 8px;
   margin-top: 6px;
   border-top: 1px solid var(--border);
@@ -786,8 +782,8 @@ body.is-col-resizing * {
 
 /* ---------- current-account sidebar ---------- */
 .sidebar {
-  width: var(--sidebar-w, 224px);
-  flex: 0 0 var(--sidebar-w, 224px);
+  width: var(--sidebar-w, 260px);
+  flex: 0 0 var(--sidebar-w, 260px);
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
   display: flex;

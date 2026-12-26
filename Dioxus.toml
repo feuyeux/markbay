@@ -3,7 +3,7 @@
 [web.app]
 
 # HTML title tag content
-title = "收藏夹工作台"
+title = "MarkBay"
 
 [web.resource]
 

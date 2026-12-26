@@ -69,7 +69,10 @@ pub fn normalize_http_url(raw: &str) -> Option<String> {
 pub fn host_of(raw: &str) -> String {
     Url::parse(raw)
         .ok()
-        .and_then(|u| u.host_str().map(|s| s.trim_start_matches("www.").to_string()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|s| s.trim_start_matches("www.").to_string())
+        })
         .unwrap_or_default()
 }
 
@@ -122,7 +125,9 @@ pub fn find_node<'a>(file: &'a BookmarksFile, id: &str) -> Option<&'a BookmarkNo
         }
         None
     }
-    file.roots_in_order().into_iter().find_map(|root| rec(root, id))
+    file.roots_in_order()
+        .into_iter()
+        .find_map(|root| rec(root, id))
 }
 
 pub fn find_node_mut<'a>(file: &'a mut BookmarksFile, id: &str) -> Option<&'a mut BookmarkNode> {
@@ -172,7 +177,9 @@ pub fn duplicate_groups(file: &BookmarksFile) -> Vec<DuplicateGroup> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     walk_nodes(file, |node| {
         if let (NodeKind::Url, Some(url)) = (node.kind, node.url.as_deref()) {
-            map.entry(canonical_url(url)).or_default().push(node.id.clone());
+            map.entry(canonical_url(url))
+                .or_default()
+                .push(node.id.clone());
         }
     });
     let mut groups: Vec<DuplicateGroup> = map
@@ -180,16 +187,28 @@ pub fn duplicate_groups(file: &BookmarksFile) -> Vec<DuplicateGroup> {
         .filter(|(_, ids)| ids.len() > 1)
         .map(|(key, node_ids)| DuplicateGroup { key, node_ids })
         .collect();
-    groups.sort_by(|a, b| b.node_ids.len().cmp(&a.node_ids.len()).then_with(|| a.key.cmp(&b.key)));
+    groups.sort_by(|a, b| {
+        b.node_ids
+            .len()
+            .cmp(&a.node_ids.len())
+            .then_with(|| a.key.cmp(&b.key))
+    });
     groups
 }
 
 /// Ids of non-root folders with no children.
 pub fn empty_folder_ids(file: &BookmarksFile) -> Vec<String> {
-    let root_ids: HashSet<&str> = file.roots_in_order().iter().map(|r| r.id.as_str()).collect();
+    let root_ids: HashSet<&str> = file
+        .roots_in_order()
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
     let mut out = Vec::new();
     walk_nodes(file, |node| {
-        if node.kind == NodeKind::Folder && node.children.is_empty() && !root_ids.contains(node.id.as_str()) {
+        if node.kind == NodeKind::Folder
+            && node.children.is_empty()
+            && !root_ids.contains(node.id.as_str())
+        {
             out.push(node.id.clone());
         }
     });
@@ -207,7 +226,7 @@ fn collect_subtree_urls(node: &BookmarkNode, set: &mut HashSet<String>) {
 
 /// Statistics for a 1→N copy preview. `added` counts folders + links that would
 /// be created; `skipped` counts source links skipped because an identical
-/// canonical URL already exists somewhere in the target folder subtree.
+/// canonical URL exists in the destination subtree or earlier in the batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CopyStats {
     pub added: usize,
@@ -216,113 +235,94 @@ pub struct CopyStats {
     pub links: usize,
 }
 
-fn count_clone_stats(node: &BookmarkNode, existing: &HashSet<String>, stats: &mut CopyStats) {
-    match node.kind {
-        NodeKind::Url => {
-            let key = canonical_url(node.url.as_deref().unwrap_or(""));
-            if existing.contains(&key) {
-                stats.skipped += 1;
-            } else {
-                stats.added += 1;
-                stats.links += 1;
-            }
-        }
-        NodeKind::Folder => {
-            stats.added += 1;
-            stats.folders += 1;
-            for child in &node.children {
-                count_clone_stats(child, existing, stats);
-            }
-        }
-    }
+/// Preview and execution traverse the same nodes. Only execution allocates identities.
+struct CopyBatch {
+    seen: HashSet<String>,
+    stats: CopyStats,
+    next_id: Option<u64>,
 }
 
-/// Preview a copy of `sources` into `target_folder_id` without mutating.
-pub fn copy_preview(target: &BookmarksFile, target_folder_id: &str, sources: &[BookmarkNode]) -> CopyStats {
-    let mut stats = CopyStats::default();
-    let Some(folder) = find_folder(target, target_folder_id) else {
-        return stats;
-    };
-    let mut existing = HashSet::new();
-    collect_subtree_urls(folder, &mut existing);
-    for source in sources {
-        count_clone_stats(source, &existing, &mut stats);
+impl CopyBatch {
+    fn new(folder: &BookmarkNode, next_id: Option<u64>) -> Self {
+        let mut seen = HashSet::new();
+        collect_subtree_urls(folder, &mut seen);
+        Self {
+            seen,
+            stats: CopyStats::default(),
+            next_id,
+        }
     }
-    stats
-}
 
-fn clone_with_new_identity(
-    source: &BookmarkNode,
-    existing: &HashSet<String>,
-    next_id: &mut u64,
-    stats: &mut CopyStats,
-) -> Option<BookmarkNode> {
-    match source.kind {
-        NodeKind::Url => {
-            let key = canonical_url(source.url.as_deref().unwrap_or(""));
-            if existing.contains(&key) {
-                stats.skipped += 1;
+    fn visit(&mut self, source: &BookmarkNode) -> Option<BookmarkNode> {
+        if source.is_link() {
+            let url = source.url.as_deref().unwrap_or_default();
+            if !self.seen.insert(canonical_url(url)) {
+                self.stats.skipped += 1;
                 return None;
             }
-            let id = *next_id;
-            *next_id += 1;
-            stats.added += 1;
-            stats.links += 1;
-            let mut node = BookmarkNode::link(
-                id.to_string(),
-                new_guid(),
-                source.name.clone(),
-                source.url.clone().unwrap_or_default(),
-            );
-            node.date_added = Some(now_chromium_micros());
-            Some(node)
+            self.stats.links += 1;
+        } else {
+            self.stats.folders += 1;
         }
-        NodeKind::Folder => {
-            let id = *next_id;
-            *next_id += 1;
-            stats.added += 1;
-            stats.folders += 1;
-            let mut folder = BookmarkNode::folder(id.to_string(), new_guid(), source.name.clone(), Vec::new());
+        self.stats.added += 1;
+        let mut copy = self.next_id.as_mut().map(|next| {
+            let id = next.to_string();
+            *next += 1;
             let now = now_chromium_micros();
-            folder.date_added = Some(now.clone());
-            folder.date_modified = Some(now);
-            for child in &source.children {
-                if let Some(cloned) = clone_with_new_identity(child, existing, next_id, stats) {
-                    folder.children.push(cloned);
-                }
+            let mut node = if source.is_link() {
+                BookmarkNode::link(
+                    id,
+                    new_guid(),
+                    source.name.clone(),
+                    source.url.clone().unwrap_or_default(),
+                )
+            } else {
+                let mut folder =
+                    BookmarkNode::folder(id, new_guid(), source.name.clone(), Vec::new());
+                folder.date_modified = Some(now.clone());
+                folder
+            };
+            node.date_added = Some(now);
+            node
+        });
+        for child in &source.children {
+            if let (Some(parent), Some(node)) = (&mut copy, self.visit(child)) {
+                parent.children.push(node);
             }
-            Some(folder)
         }
+        copy
     }
 }
 
-/// Copy `sources` into `target_folder_id`, generating new numeric IDs and v4
-/// GUIDs, skipping links whose canonical URL already exists in the target
-/// folder subtree, and leaving all existing target nodes untouched. Returns
-/// the actual stats for the applied copy. `sources` must be cloned out of their
-/// source file first (cross-account copy always is).
+pub fn copy_preview(
+    target: &BookmarksFile,
+    target_folder_id: &str,
+    sources: &[BookmarkNode],
+) -> CopyStats {
+    let Some(folder) = find_folder(target, target_folder_id) else {
+        return CopyStats::default();
+    };
+    let mut batch = CopyBatch::new(folder, None);
+    for source in sources {
+        batch.visit(source);
+    }
+    batch.stats
+}
+
+/// Append new nodes in source order. The first occurrence of each URL wins.
 pub fn copy_nodes_to_folder(
     target: &mut BookmarksFile,
     target_folder_id: &str,
     sources: &[BookmarkNode],
 ) -> Result<CopyStats, String> {
-    let Some(folder) = find_folder(target, target_folder_id) else {
-        return Err(format!("目标文件夹不存在：{target_folder_id}"));
-    };
-    let mut existing = HashSet::new();
-    collect_subtree_urls(folder, &mut existing);
-    let mut next_id = max_node_id(target).saturating_add(1).max(1);
-    let mut stats = CopyStats::default();
-    let mut clones = Vec::new();
-    for source in sources {
-        if let Some(cloned) = clone_with_new_identity(source, &existing, &mut next_id, &mut stats) {
-            clones.push(cloned);
-        }
-    }
-    let folder_mut = find_folder_mut(target, target_folder_id)
+    let next_id = max_node_id(target).saturating_add(1).max(1);
+    let folder = find_folder_mut(target, target_folder_id)
         .ok_or_else(|| format!("目标文件夹不存在：{target_folder_id}"))?;
-    folder_mut.children.extend(clones);
-    Ok(stats)
+    let mut batch = CopyBatch::new(folder, Some(next_id));
+    folder
+        .children
+        .extend(sources.iter().filter_map(|source| batch.visit(source)));
+    Ok(batch.stats)
 }
 
 /// Semantic bookmark tree used for comparisons and metadata-only rebasing.
@@ -330,8 +330,14 @@ pub fn copy_nodes_to_folder(
 /// are deliberately excluded. Names, URLs, hierarchy and sibling order are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticNode {
-    Folder { name: String, children: Vec<SemanticNode> },
-    Url { name: String, url: String },
+    Folder {
+        name: String,
+        children: Vec<SemanticNode>,
+    },
+    Url {
+        name: String,
+        url: String,
+    },
 }
 
 fn semantic_node(node: &BookmarkNode) -> SemanticNode {
@@ -350,9 +356,24 @@ fn semantic_node(node: &BookmarkNode) -> SemanticNode {
 /// Semantic children of [bookmark_bar, other, synced] in that fixed order.
 pub fn semantic_roots(file: &BookmarksFile) -> [Vec<SemanticNode>; 3] {
     [
-        file.roots.bookmark_bar.children.iter().map(semantic_node).collect(),
-        file.roots.other.children.iter().map(semantic_node).collect(),
-        file.roots.synced.children.iter().map(semantic_node).collect(),
+        file.roots
+            .bookmark_bar
+            .children
+            .iter()
+            .map(semantic_node)
+            .collect(),
+        file.roots
+            .other
+            .children
+            .iter()
+            .map(semantic_node)
+            .collect(),
+        file.roots
+            .synced
+            .children
+            .iter()
+            .map(semantic_node)
+            .collect(),
     ]
 }
 
@@ -431,13 +452,22 @@ pub fn rebase_metadata(
     }
 
     let mut map = HashMap::new();
-    for (base_root, cur_root) in baseline.roots.in_order().into_iter().zip(current.roots.in_order()) {
+    for (base_root, cur_root) in baseline
+        .roots
+        .in_order()
+        .into_iter()
+        .zip(current.roots.in_order())
+    {
         for (bc, cc) in base_root.children.iter().zip(cur_root.children.iter()) {
             collect_pairs(bc, cc, &mut map);
         }
     }
     let mut out = staged.clone();
-    apply_root(&mut out.roots.bookmark_bar, &current.roots.bookmark_bar, &map);
+    apply_root(
+        &mut out.roots.bookmark_bar,
+        &current.roots.bookmark_bar,
+        &map,
+    );
     apply_root(&mut out.roots.other, &current.roots.other, &map);
     apply_root(&mut out.roots.synced, &current.roots.synced, &map);
     out.roots.extra = current.roots.extra.clone();
@@ -455,14 +485,23 @@ mod tests {
 
     #[test]
     fn canonical_url_is_conservative() {
-        assert_eq!(canonical_url("HTTPS://Example.COM:443/a?b=1#frag"), "https://example.com/a?b=1");
+        assert_eq!(
+            canonical_url("HTTPS://Example.COM:443/a?b=1#frag"),
+            "https://example.com/a?b=1"
+        );
         assert_eq!(canonical_url("https://example.com"), "https://example.com/");
-        assert_ne!(canonical_url("https://example.com/a?x=1"), canonical_url("https://example.com/a?x=2"));
+        assert_ne!(
+            canonical_url("https://example.com/a?x=1"),
+            canonical_url("https://example.com/a?x=2")
+        );
     }
 
     #[test]
     fn normalize_urls() {
-        assert_eq!(normalize_http_url("example.com/docs").as_deref(), Some("https://example.com/docs"));
+        assert_eq!(
+            normalize_http_url("example.com/docs").as_deref(),
+            Some("https://example.com/docs")
+        );
         assert!(normalize_http_url("javascript:alert(1)").is_none());
         assert!(normalize_http_url("  ").is_none());
     }
@@ -475,24 +514,15 @@ mod tests {
             "A",
             "https://example.com/a",
         );
-        let b_node = BookmarkNode::folder(
-            "5",
-            "00000000-0000-4000-a000-000000000005",
-            "B",
-            vec![],
-        );
+        let b_node = BookmarkNode::folder("5", "00000000-0000-4000-a000-000000000005", "B", vec![]);
         let bar = BookmarkNode::folder(
             "1",
             "00000000-0000-4000-a000-000000000001",
             "Bookmarks bar",
             vec![a_node, b_node],
         );
-        let other = BookmarkNode::folder(
-            "2",
-            "00000000-0000-4000-a000-000000000002",
-            "Other",
-            vec![],
-        );
+        let other =
+            BookmarkNode::folder("2", "00000000-0000-4000-a000-000000000002", "Other", vec![]);
         let synced = BookmarkNode::folder(
             "3",
             "00000000-0000-4000-a000-000000000003",
@@ -514,7 +544,9 @@ mod tests {
         };
         let before = semantic_roots(&a);
         a.roots.bookmark_bar.name = "书签栏".to_string();
-        a.roots.bookmark_bar.children[0].extra.insert("meta_info".into(), serde_json::json!({"x": 1}));
+        a.roots.bookmark_bar.children[0]
+            .extra
+            .insert("meta_info".into(), serde_json::json!({"x": 1}));
         assert!(semantic_equal(&a, &a));
         assert_eq!(before, semantic_roots(&a));
         let mut b = a.clone();
@@ -536,8 +568,18 @@ mod tests {
                     "Bookmarks bar",
                     vec![child],
                 ),
-                other: BookmarkNode::folder("2", "00000000-0000-4000-a000-000000000002", "Other", vec![]),
-                synced: BookmarkNode::folder("3", "00000000-0000-4000-a000-000000000003", "Mobile", vec![]),
+                other: BookmarkNode::folder(
+                    "2",
+                    "00000000-0000-4000-a000-000000000002",
+                    "Other",
+                    vec![],
+                ),
+                synced: BookmarkNode::folder(
+                    "3",
+                    "00000000-0000-4000-a000-000000000003",
+                    "Mobile",
+                    vec![],
+                ),
                 extra: Default::default(),
             },
             checksum: String::new(),
@@ -553,12 +595,17 @@ mod tests {
             "https://old.example/",
         );
         old_link.date_added = Some("100".to_string());
-        old_link.extra.insert("meta_info".into(), serde_json::json!({"old": true}));
+        old_link
+            .extra
+            .insert("meta_info".into(), serde_json::json!({"old": true}));
         let baseline = make_file(old_link);
 
         let mut current = baseline.clone();
         current.roots.bookmark_bar.name = "书签栏".to_string();
-        current.roots.extra.insert("edge_root_meta".into(), serde_json::json!("v1"));
+        current
+            .roots
+            .extra
+            .insert("edge_root_meta".into(), serde_json::json!("v1"));
         current.roots.bookmark_bar.children[0].date_last_used = Some("200".to_string());
 
         // User deleted id=4 (old GUID) and added a brand-new link reusing id=4.

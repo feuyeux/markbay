@@ -352,7 +352,11 @@ fn discover_for_browser(browser: Browser, root: &Path, out: &mut Discovery) {
 
     // Union: info_cache order first, then on-disk profile directories that
     // Local State does not know about (or all dirs when Local State is absent).
-    let mut dir_names: Vec<String> = state.profiles.iter().map(|(name, _)| name.clone()).collect();
+    let mut dir_names: Vec<String> = state
+        .profiles
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
     for dir in disk_dirs {
         if !dir_names.iter().any(|known| known == &dir) {
             dir_names.push(dir);
@@ -405,7 +409,8 @@ fn discover_for_browser(browser: Browser, root: &Path, out: &mut Discovery) {
             .then_with(|| a.info.id.cmp(&b.info.id))
     });
 
-    out.accounts.extend(candidates.into_iter().map(|candidate| candidate.info));
+    out.accounts
+        .extend(candidates.into_iter().map(|candidate| candidate.info));
 }
 
 fn browser_order(browser: Browser) -> u8 {
@@ -551,7 +556,10 @@ fn parse_local_state(
         .get("last_used")
         .and_then(Value::as_str)
         .and_then(non_empty_trimmed);
-    if let Some(active) = profile.get("last_active_profiles").and_then(Value::as_array) {
+    if let Some(active) = profile
+        .get("last_active_profiles")
+        .and_then(Value::as_array)
+    {
         data.last_active_profiles = active
             .iter()
             .filter_map(Value::as_str)
@@ -584,16 +592,15 @@ fn parse_profile_meta(value: &Value) -> ProfileMeta {
         edge_first_name: text("edge_account_first_name"),
         edge_last_name: text("edge_account_last_name"),
         edge_sync_enabled: obj.get("edge_sync_enabled").and_then(json_bool),
-        active_time: obj.get("active_time").and_then(json_f64).filter(|n| n.is_finite() && *n >= 0.0),
+        active_time: obj
+            .get("active_time")
+            .and_then(json_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0),
         is_ephemeral: obj.get("is_ephemeral").and_then(json_bool),
     }
 }
 
-fn load_preferences(
-    profile_dir: &Path,
-    browser: Browser,
-    warnings: &mut Vec<String>,
-) -> PrefsInfo {
+fn load_preferences(profile_dir: &Path, browser: Browser, warnings: &mut Vec<String>) -> PrefsInfo {
     let path = profile_dir.join("Preferences");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -675,11 +682,7 @@ fn needs_preferences(meta: Option<&ProfileMeta>) -> bool {
     let Some(meta) = meta else {
         return true;
     };
-    let has_email = meta
-        .user_name
-        .as_deref()
-        .and_then(clean_email)
-        .is_some();
+    let has_email = meta.user_name.as_deref().and_then(clean_email).is_some();
     let has_account_name = combine_edge_name(
         meta.edge_first_name.as_deref(),
         meta.edge_last_name.as_deref(),
@@ -800,9 +803,11 @@ fn clean_email(value: &str) -> Option<String> {
 }
 
 fn json_f64(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|text| text.trim().parse::<f64>().ok()))
+    value.as_f64().or_else(|| {
+        value
+            .as_str()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+    })
 }
 
 fn json_bool(value: &Value) -> Option<bool> {

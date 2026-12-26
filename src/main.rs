@@ -12,7 +12,10 @@
 //! - `MARKBAY_CDP_PORT` is a debug-build-only local diagnostics hook; it is
 //!   ignored in release builds.
 
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 mod i18n;
 mod icons;
@@ -24,9 +27,9 @@ use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 
 fn main() {
     let window = WindowBuilder::new()
-        .with_title("收藏夹工作台")
-        .with_inner_size(LogicalSize::new(1360.0, 860.0))
-        .with_min_inner_size(LogicalSize::new(1120.0, 680.0))
+        .with_title("MarkBay")
+        .with_inner_size(LogicalSize::new(1180.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(1000.0, 680.0))
         .with_always_on_top(false);
     let mut cfg = Config::new()
         .with_window(window)
@@ -50,5 +53,7 @@ fn main() {
         }
     }
 
-    dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(ui::App);
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(cfg)
+        .launch(ui::App);
 }
