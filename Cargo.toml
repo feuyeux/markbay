@@ -1,6 +1,7 @@
 [package]
 name = "markbay"
-description = "MarkBay — account-first Chrome / Edge bookmark manager"
+description = "Local-first Google Chrome and Microsoft Edge bookmark manager for macOS, Windows, and Linux — deduplicate bookmarks, clean up folders, and copy across profiles safely"
+keywords = ["bookmarks", "chrome", "edge", "bookmark-manager", "dioxus"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
