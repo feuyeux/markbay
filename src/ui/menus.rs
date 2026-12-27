@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "MenuRow::item is a private constructor for static menu rows where the danger and disabled flags are self-documenting at each definition."
+)]
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -250,6 +255,12 @@ pub(super) fn menu_layer(st: &AppState, mut state: Signal<AppState>) -> Element 
                         span { class: "menu-shortcut", "Ctrl Shift Z" }
                     }
                     div { class: "menu-sep" }
+                    button {
+                        class: "menu-item", r#type: "button",
+                        onclick: move |_| { state.write().close_menu(); state.write().open_sync_modal(); },
+                        {icon("cloud", "sm")}
+                        span { class: "menu-label", "{t.sync_title}" }
+                    }
                     button {
                         class: "menu-item", r#type: "button",
                         onclick: move |_| { state.write().close_menu(); state.write().toggle_theme(); },

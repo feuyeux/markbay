@@ -6,6 +6,14 @@
 //! no real Chrome/Edge profile, no fixture directory and no user data is read
 //! or written.
 
+#![allow(
+    clippy::allow_attributes,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Integration tests assert setup and fixture invariants by panicking or unwrapping; these allowances are scoped to this test crate only."
+)]
+
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -377,7 +385,7 @@ fn discover_accounts_groups_sorts_and_reads_local_state_meta() {
 
     let roots = BrowserRoots {
         chrome: Some(chrome_root.clone()),
-        edge: Some(edge_root.clone()),
+        edge: Some(edge_root),
     };
     let discovery = discover_accounts(&roots);
 
@@ -529,7 +537,7 @@ fn preferences_fallback_without_local_state() {
     fs::create_dir_all(chrome_root.join("NotAProfile")).unwrap();
 
     let roots = BrowserRoots {
-        chrome: Some(chrome_root.clone()),
+        chrome: Some(chrome_root),
         // A root that does not exist is silently ignored.
         edge: Some(tmp.path().join("missing-edge-root")),
     };
@@ -636,7 +644,7 @@ fn local_state_without_account_fields_falls_back_to_preferences() {
     );
 
     let discovery = discover_accounts(&BrowserRoots {
-        chrome: Some(chrome_root.clone()),
+        chrome: Some(chrome_root),
         edge: None,
     });
     assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
@@ -1632,7 +1640,7 @@ fn atomic_write_writes_and_replaces_existing_destination() {
     // Overwrite with longer binary payload.
     let mut longer = vec![0u8; 131_072];
     for (index, byte) in longer.iter_mut().enumerate() {
-        *byte = (index % 251) as u8;
+        *byte = u8::try_from(index % 251).unwrap();
     }
     atomic_write(&target, &longer).unwrap();
     assert_eq!(fs::read(&target).unwrap(), longer);
@@ -1658,7 +1666,6 @@ fn atomic_write_writes_and_replaces_existing_destination() {
 }
 
 #[test]
-#[allow(clippy::permissions_set_readonly_false)]
 fn atomic_write_failures_leave_destination_intact_and_clean_temp() {
     let tmp = TempDir::new().unwrap();
 
@@ -1848,4 +1855,318 @@ fn account_bookmarks_preferred_over_local_bookmarks() {
         edge_root.join("Default").join("Bookmarks")
     );
     assert!(edge_default.has_bookmarks);
+}
+
+// ===========================================================================
+// real profile avatars and browser cloud-sync metadata
+// ===========================================================================
+
+const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\nmarkbay-avatar-test";
+
+#[test]
+fn real_avatar_uses_the_cached_profile_picture_without_network_access() {
+    let tmp = TempDir::new().unwrap();
+    let chrome_root = make_root(tmp.path(), "Chrome");
+    let edge_root = make_root(tmp.path(), "Edge");
+
+    write_local_state(
+        &chrome_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "Default": {
+                        "name": "A", "user_name": "a@example.com", "gaia_name": "A",
+                        "gaia_picture_file_name": "Google Profile Picture.png",
+                        "is_using_default_avatar": false, "use_gaia_picture": true
+                    },
+                    "Profile 1": {
+                        "name": "B", "user_name": "b@example.com", "gaia_name": "B",
+                        "is_using_default_avatar": false, "use_gaia_picture": true
+                    },
+                    "Profile 2": {
+                        "name": "C", "user_name": "c@example.com", "gaia_name": "C",
+                        "gaia_picture_file_name": "Google Profile Picture.png",
+                        "is_using_default_avatar": true, "use_gaia_picture": true
+                    },
+                    "Profile 3": {
+                        "name": "D", "user_name": "d@example.com", "gaia_name": "D",
+                        "gaia_picture_file_name": "Google Profile Picture.png",
+                        "is_using_default_avatar": false, "use_gaia_picture": false
+                    },
+                    "Profile 4": {
+                        "name": "E", "user_name": "e@example.com", "gaia_name": "E",
+                        "gaia_picture_file_name": "../escape.png"
+                    },
+                    "Profile 5": {
+                        "name": "F", "user_name": "f@example.com", "gaia_name": "F",
+                        "gaia_picture_file_name": "not-an-image.png"
+                    }
+                }
+            }
+        }),
+    );
+    for dir in [
+        "Default",
+        "Profile 1",
+        "Profile 2",
+        "Profile 3",
+        "Profile 4",
+        "Profile 5",
+    ] {
+        make_profile(&chrome_root, dir, None, None);
+    }
+    fs::write(
+        chrome_root
+            .join("Default")
+            .join("Google Profile Picture.png"),
+        TINY_PNG,
+    )
+    .unwrap();
+    // Profile 1 has no recorded filename: the browser-standard fallback name
+    // still finds the cached account picture.
+    fs::write(
+        chrome_root
+            .join("Profile 1")
+            .join("Google Profile Picture.png"),
+        TINY_PNG,
+    )
+    .unwrap();
+    for dir in ["Profile 2", "Profile 3"] {
+        fs::write(
+            chrome_root.join(dir).join("Google Profile Picture.png"),
+            TINY_PNG,
+        )
+        .unwrap();
+    }
+    // A traversal in the recorded filename must never escape the profile dir.
+    fs::write(chrome_root.join("escape.png"), TINY_PNG).unwrap();
+    fs::write(
+        chrome_root.join("Profile 5").join("not-an-image.png"),
+        b"<html>not an avatar</html>",
+    )
+    .unwrap();
+
+    write_local_state(
+        &edge_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "Profile 1": {
+                        "name": "E", "user_name": "e@example.com", "gaia_name": "E",
+                        "gaia_picture_file_name": "Edge Profile Picture.png",
+                        "is_using_default_avatar": false, "use_gaia_picture": true
+                    }
+                }
+            }
+        }),
+    );
+    make_profile(&edge_root, "Profile 1", None, None);
+    fs::write(
+        edge_root.join("Profile 1").join("Edge Profile Picture.png"),
+        TINY_PNG,
+    )
+    .unwrap();
+
+    let discovery = discover_accounts(&BrowserRoots {
+        chrome: Some(chrome_root.clone()),
+        edge: Some(edge_root.clone()),
+    });
+
+    let default = account(&discovery, "chrome:Default");
+    let avatar = default.avatar.as_ref().expect("cached avatar");
+    assert_eq!(
+        avatar.path,
+        chrome_root
+            .join("Default")
+            .join("Google Profile Picture.png")
+    );
+    assert!(avatar.data_url.starts_with("data:image/png;base64,"));
+    assert!(avatar
+        .data_url
+        .ends_with("iVBORw0KGgptYXJrYmF5LWF2YXRhci10ZXN0"));
+
+    assert!(account(&discovery, "chrome:Profile 1").avatar.is_some());
+    assert!(account(&discovery, "chrome:Profile 2").avatar.is_none());
+    assert!(account(&discovery, "chrome:Profile 3").avatar.is_none());
+    assert!(account(&discovery, "chrome:Profile 4").avatar.is_none());
+    assert!(account(&discovery, "chrome:Profile 5").avatar.is_none());
+
+    let edge = account(&discovery, "edge:Profile 1");
+    assert_eq!(
+        edge.avatar.as_ref().expect("edge avatar").path,
+        edge_root.join("Profile 1").join("Edge Profile Picture.png")
+    );
+}
+
+#[test]
+fn cloud_sync_flags_follow_chrome_edge_profile_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let chrome_root = make_root(tmp.path(), "Chrome");
+    let edge_root = make_root(tmp.path(), "Edge");
+
+    write_local_state(
+        &chrome_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "ChromeSync": { "name": "A", "user_name": "a@example.com", "gaia_name": "A" },
+                    "ChromeAccount": { "name": "B", "user_name": "b@example.com", "gaia_name": "B" },
+                    "ChromeLocal": { "name": "C", "user_name": "c@example.com", "gaia_name": "C" },
+                    "ChromeLegacy": { "name": "D", "user_name": "d@example.com", "gaia_name": "D" },
+                    "ChromeBookmarksOff": { "name": "E", "user_name": "e@example.com", "gaia_name": "E" }
+                }
+            }
+        }),
+    );
+    make_profile(
+        &chrome_root,
+        "ChromeSync",
+        Some(b"bookmarks"),
+        Some(json!({
+            "sync": {
+                "has_setup_completed": true,
+                "data_type_status_for_sync_to_signin": { "bookmarks": true }
+            }
+        })),
+    );
+    make_profile(
+        &chrome_root,
+        "ChromeAccount",
+        None,
+        Some(json!({
+            "sync": { "data_type_status_for_sync_to_signin": { "bookmarks": false } }
+        })),
+    );
+    fs::write(
+        chrome_root.join("ChromeAccount").join("AccountBookmarks"),
+        b"account-tree",
+    )
+    .unwrap();
+    make_profile(&chrome_root, "ChromeLocal", Some(b"bookmarks"), None);
+    make_profile(
+        &chrome_root,
+        "ChromeLegacy",
+        Some(b"bookmarks"),
+        Some(json!({ "sync": { "has_setup_completed": true } })),
+    );
+    make_profile(
+        &chrome_root,
+        "ChromeBookmarksOff",
+        Some(b"bookmarks"),
+        Some(json!({
+            "sync": { "has_setup_completed": true, "bookmarks": false }
+        })),
+    );
+
+    write_local_state(
+        &edge_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "EdgeSync": {
+                        "name": "F", "user_name": "f@example.com", "gaia_name": "F",
+                        "edge_sync_enabled": true
+                    },
+                    "EdgeLocalStateFallback": {
+                        "name": "G", "user_name": "g@example.com", "gaia_name": "G",
+                        "edge_sync_enabled": true
+                    },
+                    "EdgeBookmarksOff": {
+                        "name": "H", "user_name": "h@example.com", "gaia_name": "H",
+                        "edge_sync_enabled": true
+                    }
+                }
+            }
+        }),
+    );
+    make_profile(
+        &edge_root,
+        "EdgeSync",
+        Some(b"bookmarks"),
+        Some(json!({ "sync": { "bookmarks": true, "has_been_enabled": true } })),
+    );
+    make_profile(
+        &edge_root,
+        "EdgeLocalStateFallback",
+        Some(b"bookmarks"),
+        None,
+    );
+    make_profile(
+        &edge_root,
+        "EdgeBookmarksOff",
+        Some(b"bookmarks"),
+        Some(json!({ "sync": { "bookmarks": false, "has_been_enabled": true } })),
+    );
+
+    let discovery = discover_accounts(&BrowserRoots {
+        chrome: Some(chrome_root),
+        edge: Some(edge_root),
+    });
+
+    let synced = account(&discovery, "chrome:ChromeSync");
+    assert!(synced.browser_sync);
+    assert!(!synced.account_bookmarks);
+    assert!(synced.sync_enabled);
+
+    let account_tree = account(&discovery, "chrome:ChromeAccount");
+    assert!(!account_tree.browser_sync);
+    assert!(account_tree.account_bookmarks);
+    assert!(account_tree.sync_enabled);
+
+    let local = account(&discovery, "chrome:ChromeLocal");
+    assert!(!local.browser_sync);
+    assert!(!local.account_bookmarks);
+    assert!(!local.sync_enabled);
+
+    assert!(account(&discovery, "chrome:ChromeLegacy").browser_sync);
+    assert!(!account(&discovery, "chrome:ChromeBookmarksOff").browser_sync);
+    assert!(!account(&discovery, "chrome:ChromeBookmarksOff").sync_enabled);
+
+    assert!(account(&discovery, "edge:EdgeSync").browser_sync);
+    assert!(account(&discovery, "edge:EdgeLocalStateFallback").browser_sync);
+    assert!(!account(&discovery, "edge:EdgeBookmarksOff").browser_sync);
+}
+
+#[test]
+fn avatar_loader_rejects_oversize_and_linked_files() {
+    let tmp = TempDir::new().unwrap();
+    let chrome_root = make_root(tmp.path(), "Chrome");
+    write_local_state(
+        &chrome_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "Default": {
+                        "name": "A", "user_name": "a@example.com", "gaia_name": "A",
+                        "gaia_picture_file_name": "huge.png"
+                    },
+                    "Profile 1": {
+                        "name": "B", "user_name": "b@example.com", "gaia_name": "B",
+                        "gaia_picture_file_name": "linked.png"
+                    }
+                }
+            }
+        }),
+    );
+    make_profile(&chrome_root, "Default", None, None);
+    make_profile(&chrome_root, "Profile 1", None, None);
+
+    let huge = fs::File::create(chrome_root.join("Default").join("huge.png")).unwrap();
+    huge.set_len(2 * 1024 * 1024 + 1).unwrap();
+
+    #[cfg(unix)]
+    {
+        let real = chrome_root.join("Profile 1").join("real.png");
+        fs::write(&real, TINY_PNG).unwrap();
+        std::os::unix::fs::symlink(&real, chrome_root.join("Profile 1").join("linked.png"))
+            .unwrap();
+    }
+
+    let discovery = discover_accounts(&BrowserRoots {
+        chrome: Some(chrome_root),
+        edge: None,
+    });
+    assert!(account(&discovery, "chrome:Default").avatar.is_none());
+    #[cfg(unix)]
+    assert!(account(&discovery, "chrome:Profile 1").avatar.is_none());
 }

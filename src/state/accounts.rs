@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The quit and bulk-selection commands carry existing boolean UI state; migrating that command surface to enums is deferred from this lint rollout."
+)]
+
 use super::*;
 
 impl AppState {
@@ -219,7 +224,15 @@ impl AppState {
         if count == 0 {
             return;
         }
-        let next = (dialog.focused as i32 + delta).rem_euclid(count as i32) as usize;
+        let Ok(count) = i128::try_from(count) else {
+            return;
+        };
+        let Ok(focused) = i128::try_from(dialog.focused) else {
+            return;
+        };
+        let Ok(next) = usize::try_from((focused + i128::from(delta)).rem_euclid(count)) else {
+            return;
+        };
         if let Some(Modal::AccountSwitcher(d)) = self.modal.as_mut() {
             d.focused = next;
         }

@@ -19,6 +19,7 @@
 
 mod i18n;
 mod icons;
+mod live;
 mod state;
 mod ui;
 
@@ -26,6 +27,13 @@ use dioxus::desktop::tao::window::Icon;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 
 fn main() {
+    // Start the loopback bridge before the window first reads browser profiles.
+    // The core server binds 127.0.0.1 only and provisions the local helper.
+    let snapshot = markbay_core::service::load_workspace();
+    if let Err(err) = live::start(&snapshot) {
+        eprintln!("MarkBay live sync unavailable: {err}");
+    }
+
     let window = WindowBuilder::new()
         .with_title("MarkBay")
         .with_inner_size(LogicalSize::new(1180.0, 860.0))

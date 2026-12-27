@@ -2476,6 +2476,7 @@ dependencies = [
 name = "markbay-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "directories",
  "hex",
  "md-5",

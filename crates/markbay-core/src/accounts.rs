@@ -9,15 +9,23 @@
 //!
 //! ## Read-only metadata sources
 //!
-//! Only the following files are read, and only for display metadata:
+//! Only the following files are read, for local display and sync-status
+//! metadata:
 //!
 //! * `<User Data>/Local State` -> `profile.info_cache.<profile dir>`:
 //!   `name`, `user_name`, `gaia_name`, `gaia_given_name`, `active_time`,
 //!   `is_ephemeral`, plus Edge's `edge_account_first_name`,
 //!   `edge_account_last_name`, `edge_account_type`, `edge_sync_enabled`.
 //! * `<User Data>/<profile dir>/Preferences` -> `account_info` (email /
-//!   full_name, array or single object) and `profile.name`, used only as a
-//!   fallback when `Local State` is missing or incomplete.
+//!   full_name, array or single object) and `profile.name` for display
+//!   fallbacks, plus `sync` flags used to describe whether Chrome Sync / Edge
+//!   Sync is enabled for bookmarks on this profile.
+//! * `<User Data>/<profile dir>/<gaia_picture_file_name>` (for example
+//!   `Google Profile Picture.png` in Chrome or `Edge Profile Picture.png` in
+//!   Edge) -> the locally cached real account picture. The picture is only
+//!   read from inside the profile directory, is capped in size, and is exposed
+//!   as a `data:` URL so it renders without any network request. Profiles that
+//!   use the browser's default avatar keep the UI's initial-letter fallback.
 //! * existence of `<User Data>/<profile dir>/AccountBookmarks` or `Bookmarks`
 //!   (the files are not read or parsed here; the codec/service does that).
 //!   Signed-in Chrome profiles increasingly store the account's real tree in
@@ -51,6 +59,11 @@
 //! * `last_active` is the raw `active_time` value from `Local State` (an opaque
 //!   seconds-since-some-epoch number; no epoch conversion is done here), or
 //!   `0.0` when unknown.
+//! * `browser_sync` reflects bookmark-specific Chrome Sync / Edge Sync state
+//!   read from profile metadata; `account_bookmarks` records that the active
+//!   file is the account-scoped `AccountBookmarks` tree. `sync_enabled` is true
+//!   when either applies. These flags are a local, best-effort snapshot—there
+//!   is no browser login, token access or network request in MarkBay.
 //!
 //! ## Ordering
 //!
@@ -59,11 +72,13 @@
 //! `profile.last_active_profiles` / `profile.last_used` (when present), then
 //! the account id (case-insensitive) for determinism.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use crate::model::Browser;
@@ -80,6 +95,22 @@ pub const LOCAL_ACCOUNT_LABEL: &str = "本地账号";
 pub const BOOKMARKS_FILE_NAME: &str = "Bookmarks";
 /// Chromium account-scoped bookmarks filename (synced account tree).
 pub const ACCOUNT_BOOKMARKS_FILE_NAME: &str = "AccountBookmarks";
+/// Upper bound for a locally cached profile picture (2 MiB). Real Chrome and
+/// Edge avatars are tens of kilobytes; anything larger is rejected rather
+/// than embedded in the UI.
+const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A real account picture read from the browser profile's local cache.
+///
+/// `data_url` is a self-contained `data:image/...;base64,...` URL so the UI
+/// can render the picture without a network request or a custom protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountAvatar {
+    /// Path of the cached picture inside the browser's profile directory.
+    pub path: PathBuf,
+    /// Ready-to-use `data:` URL for an `<img src>` attribute.
+    pub data_url: Arc<str>,
+}
 
 /// Operating system used by the pure default-root mapping. The mapping is
 /// independent of the host so all three variants can be tested everywhere.
@@ -160,6 +191,17 @@ pub struct AccountInfo {
     /// Raw `profile.info_cache.<dir>.active_time` (opaque epoch seconds), 0.0
     /// when unknown. Only used for ordering; no epoch conversion is applied.
     pub last_active: f64,
+    /// Locally cached real account picture from the browser profile, if any.
+    pub avatar: Option<AccountAvatar>,
+    /// True when Chrome Sync / Edge Sync is enabled for bookmarks on this
+    /// profile, as far as the local profile metadata can tell.
+    pub browser_sync: bool,
+    /// True when the active bookmark file is Chromium's account-scoped
+    /// `AccountBookmarks` tree.
+    pub account_bookmarks: bool,
+    /// True when the browser can sync this profile's bookmarks remotely:
+    /// bookmark sync is enabled, or the account-scoped tree is in use.
+    pub sync_enabled: bool,
 }
 
 impl AccountInfo {
@@ -324,6 +366,9 @@ struct ProfileMeta {
     user_name: Option<String>,
     gaia_name: Option<String>,
     gaia_given_name: Option<String>,
+    gaia_picture_file_name: Option<String>,
+    is_using_default_avatar: Option<bool>,
+    use_gaia_picture: Option<bool>,
     edge_first_name: Option<String>,
     edge_last_name: Option<String>,
     edge_sync_enabled: Option<bool>,
@@ -336,6 +381,10 @@ struct PrefsInfo {
     account_email: Option<String>,
     account_full_name: Option<String>,
     profile_name: Option<String>,
+    sync_bookmarks: Option<bool>,
+    sync_bookmarks_status: Option<bool>,
+    sync_has_setup_completed: Option<bool>,
+    sync_has_been_enabled: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -383,11 +432,10 @@ fn discover_for_browser(browser: Browser, root: &Path, out: &mut Discovery) {
             continue;
         }
 
-        let prefs = if needs_preferences(meta) {
-            load_preferences(&profile_dir, browser, &mut out.warnings)
-        } else {
-            PrefsInfo::default()
-        };
+        // Preferences carries the sync flags in addition to display-name
+        // fallbacks, so it is read for every discovered profile. Missing
+        // Preferences stays silent; malformed metadata is reported in warnings.
+        let prefs = load_preferences(&profile_dir, browser, &mut out.warnings);
         let info = build_account(browser, &dir_name, profile_dir, meta, &prefs);
         candidates.push(Candidate {
             info,
@@ -592,6 +640,9 @@ fn parse_profile_meta(value: &Value) -> ProfileMeta {
         edge_first_name: text("edge_account_first_name"),
         edge_last_name: text("edge_account_last_name"),
         edge_sync_enabled: obj.get("edge_sync_enabled").and_then(json_bool),
+        gaia_picture_file_name: text("gaia_picture_file_name"),
+        is_using_default_avatar: obj.get("is_using_default_avatar").and_then(json_bool),
+        use_gaia_picture: obj.get("use_gaia_picture").and_then(json_bool),
         active_time: obj
             .get("active_time")
             .and_then(json_f64)
@@ -649,6 +700,14 @@ fn parse_preferences(value: &Value) -> PrefsInfo {
         .pointer("/profile/name")
         .and_then(Value::as_str)
         .and_then(non_empty_trimmed);
+    if let Some(sync) = value.get("sync") {
+        info.sync_bookmarks = sync.get("bookmarks").and_then(json_bool);
+        info.sync_bookmarks_status = sync
+            .pointer("/data_type_status_for_sync_to_signin/bookmarks")
+            .and_then(json_bool);
+        info.sync_has_setup_completed = sync.get("has_setup_completed").and_then(json_bool);
+        info.sync_has_been_enabled = sync.get("has_been_enabled").and_then(json_bool);
+    }
     info
 }
 
@@ -676,23 +735,6 @@ fn primary_account_info(items: &[Value]) -> Option<(Option<String>, Option<Strin
     fallback_name.map(|name| (None, Some(name)))
 }
 
-/// Preferences is only consulted when Local State cannot supply all display
-/// fields; a fully populated Local State entry needs no profile file read.
-fn needs_preferences(meta: Option<&ProfileMeta>) -> bool {
-    let Some(meta) = meta else {
-        return true;
-    };
-    let has_email = meta.user_name.as_deref().and_then(clean_email).is_some();
-    let has_account_name = combine_edge_name(
-        meta.edge_first_name.as_deref(),
-        meta.edge_last_name.as_deref(),
-    )
-    .is_some()
-        || meta.gaia_name.is_some()
-        || meta.gaia_given_name.is_some();
-    !(has_email && has_account_name && meta.name.is_some())
-}
-
 fn build_account(
     browser: Browser,
     dir_name: &str,
@@ -716,8 +758,8 @@ fn build_account(
         .or_else(|| meta.and_then(|meta| meta.gaia_given_name.clone()))
         .or_else(|| prefs.account_full_name.clone());
 
-    let sync_enabled = meta.and_then(|meta| meta.edge_sync_enabled) == Some(true);
-    let signed_in = email.is_some() || account_name.is_some() || sync_enabled;
+    let edge_sync_enabled = meta.and_then(|meta| meta.edge_sync_enabled) == Some(true);
+    let signed_in = email.is_some() || account_name.is_some() || edge_sync_enabled;
 
     let profile_name = meta
         .and_then(|meta| meta.name.clone())
@@ -726,6 +768,11 @@ fn build_account(
         .unwrap_or_else(|| dir_name.to_string());
 
     let (bookmarks_path, has_bookmarks) = resolve_bookmarks_file(&profile_dir);
+    let account_bookmarks =
+        bookmarks_path.file_name() == Some(OsStr::new(ACCOUNT_BOOKMARKS_FILE_NAME));
+    let browser_sync = browser_sync_enabled(browser, meta, prefs);
+    let sync_enabled = browser_sync || account_bookmarks;
+    let avatar = load_profile_avatar(&profile_dir, browser, meta);
 
     AccountInfo {
         id: format!("{}:{}", browser.as_str(), dir_name),
@@ -738,6 +785,104 @@ fn build_account(
         has_bookmarks,
         signed_in,
         last_active: meta.and_then(|meta| meta.active_time).unwrap_or(0.0),
+        avatar,
+        browser_sync,
+        account_bookmarks,
+        sync_enabled,
+    }
+}
+
+/// Best-effort decision based on the profile's local metadata:
+///
+/// * An explicit per-type bookmark flag wins (`sync.bookmarks` for older
+///   profiles, `sync.data_type_status_for_sync_to_signin.bookmarks` for
+///   current Chrome).
+/// * Otherwise `sync.has_setup_completed` / `sync.has_been_enabled` and Edge's
+///   `edge_sync_enabled` are used as fallbacks.
+fn browser_sync_enabled(browser: Browser, meta: Option<&ProfileMeta>, prefs: &PrefsInfo) -> bool {
+    if let Some(enabled) = prefs.sync_bookmarks_status.or(prefs.sync_bookmarks) {
+        return enabled;
+    }
+    let setup_done =
+        prefs.sync_has_setup_completed == Some(true) || prefs.sync_has_been_enabled == Some(true);
+    if browser == Browser::Edge {
+        setup_done || meta.and_then(|meta| meta.edge_sync_enabled) == Some(true)
+    } else {
+        setup_done
+    }
+}
+
+/// File names Chromium uses for the cached account picture when
+/// `gaia_picture_file_name` was not recorded (for example after an older
+/// profile's metadata was partially reset).
+fn default_avatar_file_names(browser: Browser) -> &'static [&'static str] {
+    match browser {
+        Browser::Chrome => &["Google Profile Picture.png"],
+        Browser::Edge => &["Edge Profile Picture.png"],
+    }
+}
+
+/// Resolve the real account picture from local profile files only. There is no
+/// network fallback: remote picture URLs are never fetched by MarkBay.
+fn load_profile_avatar(
+    profile_dir: &Path,
+    browser: Browser,
+    meta: Option<&ProfileMeta>,
+) -> Option<AccountAvatar> {
+    if meta.and_then(|meta| meta.is_using_default_avatar) == Some(true)
+        || meta.and_then(|meta| meta.use_gaia_picture) == Some(false)
+    {
+        return None;
+    }
+    if let Some(name) = meta.and_then(|meta| meta.gaia_picture_file_name.as_deref()) {
+        if let Some(avatar) = read_avatar_file(profile_dir, name) {
+            return Some(avatar);
+        }
+    }
+    default_avatar_file_names(browser)
+        .iter()
+        .find_map(|name| read_avatar_file(profile_dir, name))
+}
+
+fn read_avatar_file(profile_dir: &Path, name: &str) -> Option<AccountAvatar> {
+    let mut components = Path::new(name).components();
+    let Some(Component::Normal(file_name)) = components.next() else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let path = profile_dir.join(file_name);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() == 0 || metadata.len() > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() as u64 > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let mime = avatar_mime(&bytes)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(AccountAvatar {
+        path,
+        data_url: format!("data:{mime};base64,{encoded}").into(),
+    })
+}
+
+fn avatar_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12
+        && bytes.starts_with(b"RIFF")
+        && bytes.get(8..12) == Some(b"WEBP".as_slice())
+    {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 

@@ -28,6 +28,7 @@
 //!
 //! 1. Walk roots in the fixed order `bookmark_bar`, `other`, `synced`, each in
 //!    pre-order (a folder is hashed before its children; children in order).
+//!    Edge additionally checksums its `workspaces_v2` root after those three.
 //! 2. For each node append, in order:
 //!    * the node id as its canonical decimal ASCII string (`"42"` -> `b"42"`),
 //!    * the node name encoded as UTF-16 **little-endian** (no BOM, no length
@@ -39,9 +40,12 @@
 //! Root wrapper fields (root names are included as node names), dates, GUIDs,
 //! `meta_info`, `source`, `show_icon`, `visit_count`, `sync_metadata`, unknown
 //! fields and the checksums themselves are **not** part of the checksum.
-//! `sync_metadata` is treated as an opaque persisted string (Chromium stores it
-//! Base64-encoded inside the JSON string); it is preserved, not decoded or
-//! re-encoded.
+//! Edge's `workspaces_v2` root is the exception: Edge includes that root's
+//! `id`, `name`, `type`, URL/children in its stored checksum (an Edge `Bookmarks`
+//! file with a non-empty workspaces root otherwise looks corrupted). Other
+//! unknown roots stay opaque and do not affect the checksum. `sync_metadata` is
+//! treated as an opaque persisted string (Chromium stores it Base64-encoded
+//! inside the JSON string); it is preserved, not decoded or re-encoded.
 //!
 //! # Strictness rules
 //!
@@ -253,6 +257,10 @@ const NODE_FIELDS: [&str; 9] = [
 /// Fields mapped to `BookmarkRoots`; anything else inside `roots` lives in
 /// `BookmarkRoots::extra`.
 const ROOT_FIELDS: [&str; 3] = ["bookmark_bar", "other", "synced"];
+
+/// Microsoft Edge's fourth permanent bookmark root. Edge's checksum includes
+/// it; Chromium only hashes the three roots in [`ROOT_FIELDS`].
+const EDGE_WORKSPACES_ROOT: &str = "workspaces_v2";
 
 /// Fields mapped to `BookmarksFile`; anything else at the top level lives in
 /// `BookmarksFile::extra`.
@@ -471,8 +479,9 @@ impl BookmarksFile {
 
     /// Compute both checksums for the current in-memory tree.
     ///
-    /// This is a pure function of the three roots in Chromium's order. It does
-    /// not look at stored checksums and does not validate the model (use
+    /// This is a pure function of the three roots in Chromium's order, plus
+    /// Edge's `workspaces_v2` root when present. It does not look at stored
+    /// checksums and does not validate the model (use
     /// [`BookmarksFile::validate`] or [`BookmarksFile::encode_pretty`] before
     /// writing); a URL node without a URL hashes as if its URL were empty, and
     /// children of a URL node are ignored, mirroring Chromium's encoder.
@@ -482,6 +491,10 @@ impl BookmarksFile {
         for root in self.roots_in_order() {
             update_checksum(&mut md5, root);
             update_checksum(&mut sha256, root);
+        }
+        if let Some(workspaces) = self.roots.extra.get(EDGE_WORKSPACES_ROOT) {
+            update_checksum_json(&mut md5, workspaces);
+            update_checksum_json(&mut sha256, workspaces);
         }
         Checksums {
             md5: hex::encode(md5.finalize()),
@@ -610,6 +623,43 @@ fn update_checksum<D: Digest>(hasher: &mut D, node: &BookmarkNode) {
                 update_checksum(hasher, child);
             }
         }
+    }
+}
+
+/// Hash Edge's opaque `workspaces_v2` root using the same byte sequence as a
+/// parsed [`BookmarkNode`]. The root stays a raw JSON value in the model so its
+/// Edge-specific fields survive untouched, but Edge checksums its `id`, UTF-16
+/// `name`, `type`, URL and folder children just like the three core roots.
+/// Missing or malformed fields hash what is present; the resulting checksum
+/// will then differ from the stored one and validation still fails closed.
+fn update_checksum_json<D: Digest>(hasher: &mut D, value: &Value) {
+    let Some(node) = value.as_object() else {
+        return;
+    };
+    if let Some(id) = node.get("id").and_then(Value::as_str) {
+        hasher.update(id.as_bytes());
+    }
+    if let Some(name) = node.get("name").and_then(Value::as_str) {
+        for unit in name.encode_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    match node.get("type").and_then(Value::as_str) {
+        Some("url") => {
+            hasher.update(b"url");
+            if let Some(url) = node.get("url").and_then(Value::as_str) {
+                hasher.update(url.as_bytes());
+            }
+        }
+        Some("folder") => {
+            hasher.update(b"folder");
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children {
+                    update_checksum_json(hasher, child);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

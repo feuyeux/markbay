@@ -1,4 +1,5 @@
 [application]
+name = "MarkBay"
 
 [web.app]
 
@@ -18,3 +19,41 @@ script = []
 # JavaScript code file
 # serve: [dev-server] only
 script = []
+
+[bundle]
+identifier = "com.markbay.app"
+publisher = "MarkBay contributors"
+category = "Utility"
+short_description = "Local-first Chrome and Edge bookmark manager"
+long_description = "MarkBay cleans up duplicate bookmarks and empty folders, and moves bookmarks between Google Chrome and Microsoft Edge profiles. Everything stays on your computer."
+copyright = "Copyright (c) 2026 MarkBay contributors"
+icon = [
+  "assets/icons/16x16.png",
+  "assets/icons/32x32.png",
+  "assets/icons/48x48.png",
+  "assets/icons/64x64.png",
+  "assets/icons/128x128.png",
+  "assets/icons/256x256.png",
+  "assets/icons/512x512.png",
+  "assets/icons/1024x1024.png",
+]
+
+[bundle.deb]
+section = "utils"
+depends = [
+  "libwebkit2gtk-4.1-0",
+  "libgtk-3-0 | libgtk-3-0t64",
+  "libayatana-appindicator3-1",
+  "libxdo3",
+]
+
+[bundle.macos]
+bundle_name = "MarkBay"
+
+[bundle.windows]
+icon_path = "assets/icons/icon.ico"
+webview_install_mode = { DownloadBootstrapper = { silent = true } }
+
+[bundle.windows.nsis]
+installer_icon = "assets/icons/icon.ico"
+start_menu_folder = "MarkBay"

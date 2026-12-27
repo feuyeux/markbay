@@ -1,9 +1,9 @@
 //! UI state and in-memory staged operations for MarkBay's account-first workbench.
 //!
-//! The browser `Bookmarks` files are only ever written by
-//! `markbay_core::service::save_targets`; everything in this module edits
-//! per-account staged clones. Tree traversal / URL / copy helpers live in
-//! `markbay_core::ops` so the same rules as the service apply here.
+//! Everything in this module edits per-account staged clones. A save writes
+//! connected accounts through the loopback live bridge; the remaining accounts
+//! are written by `markbay_core::service::save_targets`. Tree traversal / URL /
+//! copy helpers live in `markbay_core::ops` so the same rules apply here.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+pub use copy::*;
 pub use display::*;
 pub use search::*;
 
@@ -228,40 +229,6 @@ pub struct DragState {
 }
 
 #[derive(Clone)]
-pub struct CopyTarget {
-    pub account_id: String,
-    pub checked: bool,
-    pub folder_id: String,
-}
-
-#[derive(Clone)]
-pub struct CopyDialog {
-    pub source_account: String,
-    pub source_ids: Vec<String>,
-    pub targets: Vec<CopyTarget>,
-    pub filter: String,
-}
-
-#[derive(Clone)]
-pub struct CopyTargetView {
-    pub account_id: String,
-    pub label: String,
-    pub display_name: String,
-    pub email: String,
-    pub browser: Browser,
-    pub avatar_color: &'static str,
-    pub avatar_initial: String,
-    pub link_count: usize,
-    pub checked: bool,
-    pub folder_id: String,
-    pub running: bool,
-    pub added: usize,
-    pub skipped: usize,
-    pub valid_folder: bool,
-    pub options: Vec<FolderOption>,
-}
-
-#[derive(Clone)]
 pub struct MoveDialog {
     pub account_id: String,
     pub ids: Vec<String>,
@@ -299,6 +266,7 @@ pub struct SavedOutcomeView {
     pub label: String,
     pub ok: bool,
     pub rebased: bool,
+    pub via_bridge: bool,
     pub error: Option<String>,
     pub backup_path: Option<String>,
 }
@@ -308,6 +276,10 @@ pub struct SavedDialog {
     pub total_items: usize,
     pub outcomes: Vec<SavedOutcomeView>,
     pub all_ok: bool,
+    /// At least one successfully saved account has browser sync enabled. A
+    /// local-file replacement there can later be merged with the browser's
+    /// remote tree, so the saved dialog points to the in-browser path.
+    pub sync_saved: bool,
 }
 
 #[derive(Clone)]
@@ -331,8 +303,9 @@ pub struct ConfirmDialog {
     pub quitting: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum ConfirmAction {
+    ReplaceBookmarks(Box<CopyDialog>),
     ReloadWorkspace,
     QuitBrowser {
         browser: Browser,
@@ -344,6 +317,7 @@ pub enum ConfirmAction {
 #[derive(Clone)]
 pub enum Modal {
     Copy(CopyDialog),
+    BrowserTransfer(Result<PathBuf, String>),
     Move(MoveDialog),
     NewBookmark(NewBookmarkDialog),
     EditBookmark(EditBookmarkDialog),
@@ -353,6 +327,7 @@ pub enum Modal {
     Backups(BackupsDialog),
     AccountSwitcher(AccountSwitcherDialog),
     Help,
+    Sync,
     Confirm(ConfirmDialog),
 }
 
@@ -402,6 +377,10 @@ pub struct AppState {
     pub drag: Option<DragState>,
     pub running: BrowserRunning,
     pub data_dir: PathBuf,
+    /// Accounts whose live browser bridge is currently connected. Saving these
+    /// accounts goes through `chrome.bookmarks` and takes effect immediately.
+    pub live_connected: HashSet<String>,
+    pub live_error: Option<String>,
     pub warnings: Vec<String>,
     pub warnings_dismissed: bool,
     pub history: Vec<HistEntry>,
@@ -461,6 +440,8 @@ impl AppState {
             drag: None,
             running: snapshot.running,
             data_dir: snapshot.data_dir,
+            live_connected: crate::live::connected_accounts(),
+            live_error: crate::live::start_error(),
             warnings: snapshot.warnings,
             warnings_dismissed: false,
             history: Vec::new(),
@@ -585,9 +566,9 @@ impl AppState {
         self.after_render_js(js_focus_root());
     }
 
-    pub fn set_confirm_quitting(&mut self, quitting: bool) {
+    pub fn set_confirm_quitting(&mut self) {
         if let Some(Modal::Confirm(dialog)) = self.modal.as_mut() {
-            dialog.quitting = quitting;
+            dialog.quitting = true;
         }
     }
 
@@ -599,6 +580,31 @@ impl AppState {
         self.modal = Some(Modal::Help);
         self.menu = None;
         self.after_render_js(js_focus_modal());
+    }
+
+    pub fn open_sync_modal(&mut self) {
+        self.modal = Some(Modal::Sync);
+        self.menu = None;
+        self.after_render_js(js_focus_modal());
+    }
+
+    pub fn copy_live_bridge_path(&mut self) {
+        let dir = self
+            .data_dir
+            .join(markbay_core::live_bridge::BRIDGE_DIR_NAME);
+        self.after_render_js(js_copy_clipboard(&dir.to_string_lossy()));
+        self.show_toast("已复制实时同步助手路径。", ToastKind::Info, None);
+    }
+
+    pub fn recheck_live_connection(&mut self) {
+        self.live_connected = crate::live::connected_accounts();
+        self.live_error = crate::live::start_error();
+        let msg = if self.live_connected.is_empty() {
+            "实时同步尚未连接：请在目标浏览器配置中加载 MarkBay-Bridge 扩展。"
+        } else {
+            "实时同步已连接。"
+        };
+        self.show_toast(msg, ToastKind::Info, None);
     }
 
     // -- refresh / reload ------------------------------------------------------
@@ -628,6 +634,7 @@ impl AppState {
             return;
         };
         match dialog.action {
+            ConfirmAction::ReplaceBookmarks(copy) => self.apply_copy(*copy),
             ConfirmAction::ReloadWorkspace => self.reload_now(),
             ConfirmAction::QuitBrowser {
                 browser,

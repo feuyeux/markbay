@@ -256,18 +256,21 @@ pub(crate) fn backup_bytes(
             schema: MANIFEST_SCHEMA,
             id: id.clone(),
             created_at: created_at.clone(),
-            source_path: source_path.clone(),
-            snapshot_file: snapshot_file.clone(),
+            source_path,
+            snapshot_file,
             byte_len,
-            sha256: sha256.clone(),
+            sha256,
         };
         let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = fs::remove_dir_all(&backup_dir);
+                let cleanup = match fs::remove_dir_all(&backup_dir) {
+                    Ok(()) => String::new(),
+                    Err(cleanup_err) => format!("；清理备份目录失败：{cleanup_err}"),
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("无法序列化备份清单：{err}"),
+                    format!("无法序列化备份清单：{err}{cleanup}"),
                 ));
             }
         };
@@ -295,10 +298,13 @@ pub(crate) fn backup_bytes(
             Err(err) => {
                 // Do not leave a partial backup that list_backups or the UI
                 // could mistake for restorable data.
-                let _ = fs::remove_dir_all(&backup_dir);
+                let cleanup = match fs::remove_dir_all(&backup_dir) {
+                    Ok(()) => String::new(),
+                    Err(cleanup_err) => format!("；清理备份目录失败：{cleanup_err}"),
+                };
                 return Err(io_context(
                     err,
-                    format!("写入备份失败 {}", backup_dir.display()),
+                    format!("写入备份失败 {}{cleanup}", backup_dir.display()),
                 ));
             }
         }
@@ -491,7 +497,9 @@ pub(crate) fn atomic_write_checked(
             // the process default. Windows has no comparable permission bits.
             if let Ok(meta) = fs::metadata(path) {
                 if meta.is_file() {
-                    let _ = fs::set_permissions(&temp_path, meta.permissions());
+                    fs::set_permissions(&temp_path, meta.permissions()).map_err(|err| {
+                        io_context(err, format!("无法保留目标文件权限 {}", path.display()))
+                    })?;
                 }
             }
         }
@@ -506,7 +514,15 @@ pub(crate) fn atomic_write_checked(
     })();
 
     if let Err(err) = result {
-        let _ = fs::remove_file(&temp_path);
+        if let Err(cleanup_err) = fs::remove_file(&temp_path) {
+            return Err(io_context(
+                err,
+                format!(
+                    "写入失败后无法清理临时文件 {}：{cleanup_err}",
+                    temp_path.display()
+                ),
+            ));
+        }
         return Err(err);
     }
 
@@ -602,6 +618,11 @@ impl UtcDateTime {
 
 /// Convert days since 1970-01-01 to a proleptic Gregorian (year, month, day).
 /// Howard Hinnant's `civil_from_days` algorithm; no external time crate.
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "Howard Hinnant's civil_from_days bounds doe to 0..=146095, month to 1..=12 and day to 1..=31 before the numeric casts."
+)]
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

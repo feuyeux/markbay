@@ -11,5 +11,28 @@ jobs:
       - name: Test the minimum supported Rust version
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-          rustup toolchain install "$version" --profile minimal
+          rustup toolchain install "$version" --profile minimal --component clippy,rustfmt
+          cargo +"$version" fmt --all -- --check
+          cargo +"$version" clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo +"$version" test --locked --workspace
+
+  ohmyrust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ohmyrust audit and receipt gate
+        uses: agnogad/ohmyrust@v0.5.0
+        with:
+          strict: "true"
+          min-score: "80"
+          sarif: "true"
+          receipt: "true"
+      - name: Upload ohmyrust report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ohmyrust
+          path: |
+            ohmyrust.sarif
+            .ohmyrust/receipt.json
+          if-no-files-found: warn

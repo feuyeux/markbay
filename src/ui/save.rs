@@ -7,10 +7,32 @@ fn start_save(mut state: Signal<AppState>) {
     let Some(targets) = state.write().begin_save() else {
         return;
     };
-    let data_dir = state.read().data_dir.clone();
+    let (data_dir, live_ids, scopes) = {
+        let st = state.read();
+        let scopes = st
+            .accounts
+            .iter()
+            .map(|account| (account.id().to_string(), crate::live::scope_for(account)))
+            .collect::<std::collections::HashMap<_, _>>();
+        (st.data_dir.clone(), st.live_connected.clone(), scopes)
+    };
     spawn(async move {
         let result = spawn_blocking(move || {
-            let outcomes = service::save_targets(&targets, browser_running(), &data_dir);
+            let (live_targets, disk_targets): (Vec<_>, Vec<_>) =
+                targets.into_iter().partition(|target| {
+                    live_ids.contains(&target.account_id) && scopes.contains_key(&target.account_id)
+                });
+            let mut outcomes = Vec::new();
+            for target in live_targets {
+                if let Some(scope) = scopes.get(&target.account_id).copied() {
+                    outcomes.push(save_live_target(&target, scope, &data_dir));
+                }
+            }
+            outcomes.extend(service::save_targets(
+                &disk_targets,
+                browser_running(),
+                &data_dir,
+            ));
             (outcomes, service::list_backups(&data_dir))
         })
         .await;
@@ -29,6 +51,100 @@ fn start_save(mut state: Signal<AppState>) {
     });
 }
 
+fn save_live_target(
+    target: &service::SaveTarget,
+    scope: markbay_core::live_bridge::BookmarkScope,
+    data_dir: &std::path::Path,
+) -> service::SaveOutcome {
+    let backup_path = match markbay_core::fsutil::backup_bookmarks(
+        &target.bookmarks_path,
+        &data_dir.join("backups"),
+    ) {
+        Ok(info) => Some(info.backup_path),
+        Err(err) => {
+            return live_save_failure(
+                target,
+                format!("创建保存前备份失败，未写入浏览器：{err}"),
+                None,
+            )
+        }
+    };
+    let Some(expected) = target.base_file.as_deref() else {
+        return live_save_failure(
+            target,
+            "该账号没有可用的读取基线，无法安全实时同步；请重新扫描账号后再试。".to_string(),
+            backup_path,
+        );
+    };
+    let revision = crate::live::next_revision();
+    if let Err(err) =
+        crate::live::push_tree(&target.account_id, scope, revision, target.file.as_ref())
+    {
+        return live_save_failure(target, err, backup_path);
+    }
+    let applied = crate::live::wait_applied(&target.account_id, revision, Duration::from_secs(60));
+    let snapshots = match applied {
+        Ok(snapshots) => snapshots,
+        Err(err) => return live_save_failure(target, err, backup_path),
+    };
+    let Some(live_roots) = snapshots.select(scope).cloned() else {
+        return live_save_failure(
+            target,
+            "浏览器已返回同步结果，但没有对应的书签目录；请重新扫描账号。".to_string(),
+            backup_path,
+        );
+    };
+    let merged = markbay_core::live_bridge::merge_live_into_file(
+        Some(expected),
+        Some(&target.file),
+        &live_roots,
+    );
+    if let Err(err) = merged.validate() {
+        return live_save_failure(
+            target,
+            format!("浏览器已应用更改，但本地状态校验失败，请重新扫描账号：{err}"),
+            backup_path,
+        );
+    }
+    let (saved_file, new_baseline_sha256) = match markbay_core::live_bridge::wait_for_matching_file(
+        &target.bookmarks_path,
+        &target.file,
+        Duration::from_secs(8),
+    ) {
+        Some((disk_file, baseline)) => (disk_file, Some(baseline)),
+        None => (merged, None),
+    };
+    service::SaveOutcome {
+        account_id: target.account_id.clone(),
+        label: target.account_id.clone(),
+        ok: true,
+        backup_path,
+        new_baseline_sha256,
+        rebased: false,
+        saved_file: Some(saved_file),
+        via_bridge: true,
+        error: None,
+    }
+}
+
+fn live_save_failure(
+    target: &service::SaveTarget,
+    error: String,
+    backup_path: Option<std::path::PathBuf>,
+) -> service::SaveOutcome {
+    service::SaveOutcome {
+        account_id: target.account_id.clone(),
+        label: target.account_id.clone(),
+        ok: false,
+        backup_path,
+        new_baseline_sha256: None,
+        rebased: false,
+        saved_file: None,
+        via_bridge: true,
+        error: Some(error),
+    }
+}
+
 pub(super) fn modal_save(
     st: &AppState,
     mut state: Signal<AppState>,
@@ -43,15 +159,21 @@ pub(super) fn modal_save(
         .map(|b| b.label())
         .collect::<Vec<_>>()
         .join(lang.and_word());
-    let can_save = !changed.is_empty() && blocked.is_empty();
+    let has_live = changed
+        .iter()
+        .any(|(i, _)| st.live_connected.contains(st.accounts[*i].id()));
+    let can_save = !changed.is_empty() && (blocked.is_empty() || has_live);
 
     let row_els: Vec<Element> = changed
         .iter()
         .map(|(i, count)| {
             let account = &st.accounts[*i];
             let browser = account.loaded.info.browser;
-            let running = st.running.is_running(browser);
-            let cls = if running {
+            let live = st.live_connected.contains(account.id());
+            let running = st.running.is_running(browser) && !live;
+            let cls = if live {
+                "save-row live"
+            } else if running {
                 "save-row blocked"
             } else {
                 "save-row"
@@ -59,6 +181,12 @@ pub(super) fn modal_save(
             let name = account.display_name();
             let initial = avatar_initial(&name);
             let color = account_color(account.id());
+            let avatar_src = account
+                .loaded
+                .info
+                .avatar
+                .as_ref()
+                .map(|avatar| avatar.data_url.clone());
             let label = account.label();
             let acct_key = account.id().to_string();
             let email = account_email(&account.loaded.info);
@@ -67,15 +195,25 @@ pub(super) fn modal_save(
             } else {
                 "save-row-state ok"
             };
-            let state_label = if running {
+            let state_label = if live {
+                t.live_saving.to_string()
+            } else if running {
                 lang.need_quit_browser(browser.label())
             } else {
                 t.ready.to_string()
             };
-            let state_icon = if running { "warning" } else { "check" };
+            let state_icon = if live {
+                "cloud"
+            } else if running {
+                "warning"
+            } else {
+                "check"
+            };
             rsx! {
                 div { class: "{cls}", key: "{acct_key}",
-                    span { class: "save-avatar", style: "background:{color}", "{initial}" }
+                    span { class: "save-avatar", style: "background:{color}",
+                        {avatar_face(avatar_src, &initial)}
+                    }
                     div { class: "save-row-main",
                         div { class: "save-row-name-line",
                             {browser_icon(browser, "xxs")}
@@ -109,9 +247,8 @@ pub(super) fn modal_save(
             }
         })
         .collect();
-
     let callout: Element = if !blocked.is_empty() {
-        let names = blocked_names.clone();
+        let names = blocked_names;
         rsx! {
             div { class: "callout warn",
                 {icon("warning", "sm")}
@@ -131,6 +268,16 @@ pub(super) fn modal_save(
             div { class: "callout warn",
                 {icon("warning", "sm")}
                 div { class: "callout-main", "{err}" }
+            }
+        }
+    } else if has_live {
+        rsx! {
+            div { class: "callout ok",
+                {icon("cloud", "sm")}
+                div { class: "callout-main",
+                    strong { "{t.live_sync}" }
+                    "{t.live_connected_summary}"
+                }
             }
         }
     } else {
@@ -225,6 +372,15 @@ pub(super) fn modal_saved(
             } else {
                 rsx! {}
             };
+            let live_el: Element = if o.ok && o.via_bridge {
+                rsx! {
+                    div { class: "saved-row-rebased",
+                        {icon("cloud", "xxs")} " {t.live_saved}"
+                    }
+                }
+            } else {
+                rsx! {}
+            };
             rsx! {
                 div { class: "{cls}", key: "{account_id}",
                     div { class: "saved-row-top",
@@ -233,6 +389,7 @@ pub(super) fn modal_saved(
                     }
                     {err_el}
                     {rebased_el}
+                    {live_el}
                     {backup_el}
                 }
             }
@@ -263,6 +420,12 @@ pub(super) fn modal_saved(
                             }
                         }
                     }
+                    if dialog.sync_saved {
+                        div { class: "callout warn",
+                            {icon("warning", "sm")}
+                            div { class: "callout-main", "{t.external_change}" }
+                        }
+                    }
                 }
                 div { class: "modal-foot",
                     div { class: "grow",
@@ -286,6 +449,10 @@ pub(super) fn modal_saved(
 
 // -- Backups Modal -----------------------------------------------------------
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Backup sizes are displayed with one decimal place; the bounded display-only conversion from bytes to f64 does not affect any calculation."
+)]
 fn format_bytes(n: u64) -> String {
     if n >= 1024 * 1024 {
         format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
@@ -335,18 +502,30 @@ pub(super) fn modal_backups(
                 let size = format_bytes(backup.byte_len);
                 let path = backup.backup_path.display().to_string();
                 let acct_badge = matched.map(|a| {
-                    (a.label(), a.loaded.info.browser, account_color(a.id()), avatar_initial(&a.display_name()))
+                    (
+                        a.label(),
+                        a.loaded.info.browser,
+                        account_color(a.id()),
+                        avatar_initial(&a.display_name()),
+                        a.loaded
+                            .info
+                            .avatar
+                            .as_ref()
+                            .map(|avatar| avatar.data_url.clone()),
+                    )
                 });
                 rsx! {
                     div { class: "backup-row", key: "{path}",
-                        if let Some((_, _, color, initial)) = &acct_badge {
-                            span { class: "backup-avatar", style: "background:{color}", "{initial}" }
+                        if let Some((_, _, color, initial, avatar_src)) = &acct_badge {
+                            span { class: "backup-avatar", style: "background:{color}",
+                                {avatar_face(avatar_src.clone(), initial)}
+                            }
                         } else {
                             span { class: "backup-avatar fallback", {icon("backup", "xs")} }
                         }
                         div { class: "backup-main",
                             div { class: "backup-title",
-                                if let Some((label, browser, _, _)) = &acct_badge {
+                                if let Some((label, browser, _, _, _)) = &acct_badge {
                                     span { class: "backup-acct",
                                         {browser_icon(*browser, "xxs")}
                                         "{label}"

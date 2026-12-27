@@ -225,6 +225,11 @@ pub fn icon(name: &str, extra_class: &str) -> Element {
                 path { d: "M13.8 10.2a3.8 3.8 0 0 0-5.4 0l-2.7 2.7a3.8 3.8 0 0 0 5.4 5.4l1.3-1.3" }
             }
         },
+        "cloud" => rsx! {
+            svg { class: "{class}", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.75", stroke_linecap: "round", stroke_linejoin: "round",
+                path { d: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" }
+            }
+        },
         "refresh" => rsx! {
             svg { class: "{class}", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round", stroke_linejoin: "round",
                 path { d: "M20 11a8 8 0 0 0-14.6-4.4L4 8.5" }
@@ -339,6 +344,12 @@ pub fn icon(name: &str, extra_class: &str) -> Element {
 
 /// Generate a crisp 4x4 supersampled RGBA native window icon matching the
 /// MarkBay emblem (teal squircle + white M-ribbon + seafoam bay arc + beacon).
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "The software rasterizer intentionally works in f32 over bounded pixel coordinates and clamps each channel to 0.0..=255.0 before casting to u8."
+)]
 pub fn window_icon_rgba(size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size as usize) * (size as usize) * 4];
     let s = size as f32;

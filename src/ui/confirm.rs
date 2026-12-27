@@ -13,6 +13,7 @@ pub(super) fn modal_confirm(
     let confirm_label = dialog.confirm_label.clone();
     let action = dialog.action.clone();
     let is_busy = dialog.quitting;
+    let replacing = matches!(action, ConfirmAction::ReplaceBookmarks(_));
     let btn_label = if is_busy {
         t.quitting_label.to_string()
     } else {
@@ -27,20 +28,20 @@ pub(super) fn modal_confirm(
                 div { class: "modal-body",
                     div { class: "callout warn",
                         {icon("warning", "sm")}
-                        div { class: "callout-main", "{body}" }
+                        div { class: "callout-main", style: "white-space: pre-line; overflow-wrap: anywhere", "{body}" }
                     }
                 }
                 div { class: "modal-foot",
                     div { class: "grow" }
-                    button { class: "btn ghost", r#type: "button", disabled: is_busy, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
+                    button { class: "btn ghost", r#type: "button", autofocus: replacing, disabled: is_busy, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
                     button {
                         class: "btn primary danger-solid",
                         r#type: "button",
-                        autofocus: true,
+                        autofocus: !replacing,
                         disabled: is_busy,
                         onclick: move |_| {
                             if let ConfirmAction::QuitBrowser { browser, return_to_save } = action.clone() {
-                                state.write().set_confirm_quitting(true);
+                                state.write().set_confirm_quitting();
                                 spawn(async move {
                                     let outcome = spawn_blocking(move || (quit_browser(browser), browser_running())).await;
                                     if let Ok((result, running)) = outcome {

@@ -17,6 +17,9 @@ impl AppState {
     pub fn blocked_browsers(&self) -> Vec<Browser> {
         let mut blocked: Vec<Browser> = Vec::new();
         for (i, _) in self.changed_accounts() {
+            if self.live_connected.contains(self.accounts[i].id()) {
+                continue;
+            }
             let browser = self.accounts[i].loaded.info.browser;
             if self.running.is_running(browser) && !blocked.contains(&browser) {
                 blocked.push(browser);
@@ -44,7 +47,9 @@ impl AppState {
         let mut saved_items = 0usize;
         let mut attempted_items = 0usize;
         let mut all_ok = true;
+        let mut sync_saved = false;
         for outcome in outcomes {
+            let via_bridge = outcome.via_bridge;
             let idx = self.account_idx(&outcome.account_id);
             let label = idx
                 .map(|i| self.accounts[i].label())
@@ -62,6 +67,10 @@ impl AppState {
                         account.staged = Some(Arc::new(saved));
                     }
                     account.loaded.file = account.staged.clone();
+                    // A bridge save is written through the browser API and
+                    // participates in sync correctly; the old local-file
+                    // warning only applies to direct file replacement.
+                    sync_saved |= account.loaded.info.sync_enabled && !via_bridge;
                 }
             } else {
                 all_ok = false;
@@ -71,6 +80,7 @@ impl AppState {
                 label,
                 ok: outcome.ok,
                 rebased: outcome.rebased,
+                via_bridge,
                 error: outcome.error,
                 backup_path: outcome.backup_path.map(|p| p.display().to_string()),
             });
@@ -91,16 +101,28 @@ impl AppState {
             self.menu = None;
             self.drag = None;
         }
+        // A live apply may adopt browser-assigned IDs for newly created nodes;
+        // a folder-only view can therefore point at an ID that no longer exists.
+        self.ensure_view_valid();
         self.modal = Some(Modal::Saved(SavedDialog {
             total_items: if any_ok { saved_items } else { attempted_items },
             outcomes: views,
             all_ok: any_ok && all_ok,
+            sync_saved,
         }));
         self.after_render_js(js_focus_root());
     }
 
     pub fn begin_save(&mut self) -> Option<Vec<service::SaveTarget>> {
-        if !matches!(self.modal, Some(Modal::Save(_))) || !self.blocked_browsers().is_empty() {
+        if !matches!(self.modal, Some(Modal::Save(_))) {
+            return None;
+        }
+        if !self.blocked_browsers().is_empty()
+            && !self
+                .changed_accounts()
+                .iter()
+                .any(|(i, _)| self.live_connected.contains(self.accounts[*i].id()))
+        {
             return None;
         }
         let targets: Vec<_> = self

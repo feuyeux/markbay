@@ -39,6 +39,14 @@
 //! fixtures that say so). `computed_checksums()` is always asserted for both
 //! algorithms.
 
+#![allow(
+    clippy::allow_attributes,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Integration tests assert setup and fixture invariants by panicking or unwrapping; these allowances are scoped to this test crate only."
+)]
+
 use markbay_core::codec::{ChecksumAlgorithm, Checksums, CodecError, MAX_NODE_ID};
 use markbay_core::model::{BookmarkNode, BookmarkRoots, BookmarksFile, NodeKind};
 use serde_json::{json, Map, Value};
@@ -471,6 +479,84 @@ fn golden_chromium_upstream_fixture_matches_browser_checksums() {
     let reparsed = parse(&encoded);
     assert_eq!(file, reparsed);
     assert_eq!(reparsed.computed_checksums(), expected);
+}
+
+#[test]
+fn edge_workspaces_root_is_included_in_the_checksum() {
+    // Edge's Bookmarks files have a fourth root, workspaces_v2, and Edge's
+    // checksum covers it after Chromium's three standard roots. Real Edge 159
+    // files fail with "stored MD5 checksum mismatch" if only the three roots
+    // are hashed (even when the workspaces root is empty).
+    let mut doc: Value = serde_json::from_str(SMALL_GOLDEN).unwrap();
+    doc["roots"]["workspaces_v2"] = json!({
+        "children": [{
+            "date_added": "13390000000000020",
+            "guid": "5d6e7f80-91a2-4b3c-8d4e-5f60718293a4",
+            "id": "10",
+            "name": "Work link",
+            "type": "url",
+            "url": "https://workspaces.example/"
+        }],
+        "date_added": "0",
+        "date_modified": "0",
+        "guid": "4d5e6f70-81a2-4b3c-9d4e-5f60718293a4",
+        "id": "9",
+        "name": "Workspaces",
+        "type": "folder"
+    });
+    // Python hashlib golden values for the three standard roots followed by
+    // this workspaces_v2 root (same byte sequence as Chromium's encoder).
+    doc["checksum"] = json!("dcfb8ebddb1604abdb816abf3f913d20");
+    doc["checksum_sha256"] =
+        json!("682ccab897aa43790ab13af244c9b0b4f86c4baec21a238993dee92df728fc2f");
+
+    let edge_json = serde_json::to_string(&doc).unwrap();
+    let file = BookmarksFile::from_json_str(&edge_json)
+        .expect("Edge's workspaces_v2 root must be part of the accepted checksum");
+    let checksums = file.computed_checksums();
+    assert_eq!(checksums.md5, "dcfb8ebddb1604abdb816abf3f913d20");
+    assert_eq!(
+        checksums.sha256,
+        "682ccab897aa43790ab13af244c9b0b4f86c4baec21a238993dee92df728fc2f"
+    );
+    assert_eq!(file.roots.extra["workspaces_v2"]["name"], "Workspaces");
+    assert_eq!(
+        file.node_count(),
+        7,
+        "workspaces are intentionally not editable"
+    );
+
+    // The same file with Chromium's three-root checksum must still be rejected.
+    let mut legacy = doc.clone();
+    legacy["checksum"] = json!("381b61ed6a96efda049687f86c03896f");
+    legacy["checksum_sha256"] =
+        json!("40ff37f4b2d94a3f421fd0b403a860510d884068913d467a196a456ed9dc8fbd");
+    assert!(matches!(
+        BookmarksFile::from_json_str(&legacy.to_string()),
+        Err(CodecError::ChecksumMismatch {
+            algorithm: ChecksumAlgorithm::Md5,
+            ..
+        })
+    ));
+
+    // An unrelated extra root remains opaque and does not change the digest.
+    let mut unrelated = doc.clone();
+    unrelated["roots"]["future_root"] = json!({"name": "Ignored by Edge"});
+    unrelated["checksum_sha256"] =
+        json!("682ccab897aa43790ab13af244c9b0b4f86c4baec21a238993dee92df728fc2f");
+    let file = BookmarksFile::from_json_str(&unrelated.to_string()).unwrap();
+    assert_eq!(file.computed_checksums(), checksums);
+
+    // Re-encoding an Edge file updates the workspaces checksum for an edit.
+    let mut edited = file;
+    edited.roots.bookmark_bar.children[0].name = "Changed".to_string();
+    let reparsed = parse(&edited.encode_pretty().unwrap());
+    assert_eq!(reparsed.computed_checksums(), edited.computed_checksums());
+    assert_eq!(
+        reparsed.roots.extra["workspaces_v2"]["children"][0]["name"],
+        "Work link"
+    );
+    assert_ne!(reparsed.computed_checksums(), checksums);
 }
 
 #[test]
@@ -2089,4 +2175,62 @@ fn encode_pretty_is_deterministic_utf8_without_bom() {
     assert!(small.contains("Café ☕"));
     assert!(small.contains("工作 / 学习 🚀"));
     assert!(small.contains('\n'));
+}
+
+#[test]
+fn replace_tree_roundtrips_with_target_roots_metadata_and_checksum_format() {
+    use markbay_core::ops::{self, TreeCopy};
+    for (from, to) in [
+        (SMALL_GOLDEN, CHROMIUM_GOLDEN),
+        (CHROMIUM_GOLDEN, SMALL_GOLDEN),
+    ] {
+        let source = parse(from);
+        let mut target = parse(to);
+        target
+            .roots
+            .other
+            .extra
+            .insert("custom".into(), json!(true));
+        target.roots.extra.insert("edge".into(), json!(123));
+        target.extra.insert("target".into(), json!(42));
+        if to == SMALL_GOLDEN {
+            target.checksum_sha256 = Some(target.computed_checksums().sha256);
+        }
+        let original = target.clone();
+        let max = ops::max_node_id(&original);
+        let expected = TreeCopy::Replace.preview(&target, &source);
+        let changes = TreeCopy::Replace.apply(&mut target, &source).unwrap();
+        assert_eq!(expected, changes);
+        let saved = parse(&target.encode_pretty().unwrap());
+        assert_eq!(ops::semantic_roots(&saved), ops::semantic_roots(&source));
+        assert_eq!(saved.sync_metadata, original.sync_metadata);
+        assert_eq!(
+            saved.checksum_sha256.is_some(),
+            original.checksum_sha256.is_some()
+        );
+        assert_eq!(saved.extra, original.extra);
+        assert_eq!(saved.roots.extra, original.roots.extra);
+        for (new, old) in saved
+            .roots_in_order()
+            .into_iter()
+            .zip(original.roots_in_order())
+        {
+            assert_eq!(
+                (&new.name, &new.guid, &new.id, &new.extra),
+                (&old.name, &old.guid, &old.id, &old.extra)
+            );
+        }
+        ops::walk_nodes(&saved, |n| {
+            if !ops::is_root_id(&saved, &n.id) {
+                assert!(n.id.parse::<u64>().unwrap() > max);
+                ops::walk_nodes(&source, |src| assert_ne!(src.guid, n.guid));
+            }
+        });
+        let mut again = saved.clone();
+        assert_eq!(
+            TreeCopy::Replace.apply(&mut again, &source).unwrap(),
+            ops::TreeChanges::default()
+        );
+        assert_eq!(again, saved);
+    }
 }

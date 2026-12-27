@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "MarkBay · 浏览器实时同步",
+  "version": "1.2.0",
+  "description": "Synchronize MarkBay bookmark edits live with this Chrome or Edge profile.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApnLKpqIW40lz5QXetZ3BoqdSCggEqe6D2Prl9V3Nu8TV91rGIqubdVJpESHBdyvVbtOTRU0Y/o9fBCXg/WOdorCtwhfoE9xZR+xwkoWC30M9YxGqKKsf7fTYSEcCtNVYU8a23GIMepvGcH2WnJaU2soC5NvO5nUBRFLX5o+jqOp0bgKBQ+ZzWOaeCEoXW6TWZ3SbGvbN1Qn/BmhKcby3w4uiIpCvtaWTjiSrGk5qWP/kLEZwCvoeqDR14//ppma7hde1/kh/CGrT2nP6ZpiotUbIe9ocwp6pjDg3ouEuLXphYAFfgMxUKTO3SVEUKHxPp+cgNPa8C/5JWiahIpJMBQIDAQAB",
+  "permissions": ["bookmarks", "storage", "offscreen", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": {
+    "default_title": "MarkBay · 浏览器实时同步",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"
+  }
+}

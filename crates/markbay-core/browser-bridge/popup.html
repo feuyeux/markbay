@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>MarkBay · 实时同步</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <div class="title-row">
+        <span id="dot" class="dot"></span>
+        <strong id="title">正在检测 MarkBay…</strong>
+      </div>
+      <span id="browser-tag" class="tag"></span>
+    </div>
+    <p id="sub" class="sub">连接后，在 MarkBay 中的任何修改都会立即在此浏览器窗口生效。</p>
+    <div id="stats" class="stats" hidden></div>
+    <div class="foot">
+      <button id="reconnect" type="button">立即检测 / 重连</button>
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

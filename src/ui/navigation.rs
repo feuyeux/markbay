@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "smart_item's active and warn_badge flags are presentation toggles for fixed sidebar entries; enums would not simplify the three call sites."
+)]
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -17,6 +22,12 @@ pub(super) fn topbar(st: &AppState, mut state: Signal<AppState>) -> Element {
     let t = tr(lang);
     let dirty = st.dirty_total();
     let changed = st.changed_accounts().len();
+    let live_count = st.live_connected.len();
+    let live_help = if live_count > 0 {
+        t.live_connected_summary
+    } else {
+        t.live_help_lead
+    };
     let save_label = lang.save_btn_label(changed, dirty);
     let save_title = lang.save_btn_title(changed, dirty);
     let save_cls = if dirty > 0 {
@@ -126,6 +137,20 @@ pub(super) fn topbar(st: &AppState, mut state: Signal<AppState>) -> Element {
                 }
 
                 button {
+                    class: if live_count > 0 { "live-pill on" } else { "live-pill" },
+                    r#type: "button",
+                    title: "{live_help}",
+                    aria_label: "{t.live_help_title}",
+                    onclick: move |_| state.write().open_sync_modal(),
+                    {icon("cloud", "xs")}
+                    if live_count > 0 {
+                        span { "{t.live_sync} · {live_count}" }
+                    } else {
+                        span { "{t.live_sync}" }
+                    }
+                }
+
+                button {
                     class: "{save_cls}",
                     r#type: "button",
                     disabled: dirty == 0,
@@ -225,6 +250,12 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
     let name = account.display_name();
     let initial = avatar_initial(&name);
     let color = account_color(&id);
+    let avatar_src = account
+        .loaded
+        .info
+        .avatar
+        .as_ref()
+        .map(|avatar| avatar.data_url.clone());
     let browser = account.loaded.info.browser;
     let bcls = browser.as_str();
     let links = account.link_count();
@@ -266,7 +297,7 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
             onclick: move |_| state.write().switch_account(&id_click),
             span { class: "rail-active-pill" }
             span { class: "rail-avatar", style: "background:{color}",
-                span { class: "rail-initial", "{initial}" }
+                {avatar_face(avatar_src, &initial)}
                 span { class: "rail-browser-emblem {bcls}",
                     {browser_icon(browser, "xxs")}
                 }
@@ -463,7 +494,7 @@ fn side_row_view(
     let id_ctx = id.clone();
     let id_over = id.clone();
     let id_leave = id.clone();
-    let id_drop = id.clone();
+    let id_drop = id;
     let chev_cls = if side.expanded {
         "side-chev open"
     } else {
@@ -558,6 +589,12 @@ pub(super) fn sidebar(
     let name = account.display_name();
     let initial = avatar_initial(&name);
     let color = account_color(&acct_id);
+    let avatar_src = account
+        .loaded
+        .info
+        .avatar
+        .as_ref()
+        .map(|avatar| avatar.data_url.clone());
     let browser = account.loaded.info.browser;
     let pending = account.dirty;
     let editable = account.editable();
@@ -570,6 +607,11 @@ pub(super) fn sidebar(
         .map(|side| side_row_view(st, state, account, side))
         .collect();
     let backup_count = st.backups.len();
+    let sync_count = st
+        .accounts
+        .iter()
+        .filter(|account| account.loaded.info.sync_enabled)
+        .count();
 
     let lang = st.lang;
     let t = tr(lang);
@@ -590,10 +632,17 @@ pub(super) fn sidebar(
                     r#type: "button",
                     title: "{t.switch_account} (Ctrl+J)",
                     onclick: move |_| state.write().open_account_switcher(),
-                    div { class: "acct-avatar", style: "background:{color}", "{initial}" }
+                    div { class: "acct-avatar", style: "background:{color}",
+                        {avatar_face(avatar_src, &initial)}
+                    }
                     div { class: "acct-info",
                         div { class: "acct-name-row",
                             span { class: "acct-name", "{name}" }
+                            if account.loaded.info.sync_enabled {
+                                span { class: "acct-sync-tag", title: "{t.sync_chip_title}",
+                                    {icon("cloud", "xxs")}
+                                }
+                            }
                             if !editable {
                                 span { class: "acct-ro-tag", {icon("lock", "xxs")} "{t.readonly}" }
                             }
@@ -624,6 +673,7 @@ pub(super) fn sidebar(
                         span { "{folder_label}" }
                     }
                 }
+                {transfer::cross_browser_button(st, state)}
             }
 
             div { class: "sidebar-scroll",
@@ -654,6 +704,24 @@ pub(super) fn sidebar(
             }
 
             div { class: "sidebar-foot",
+                if file.is_some() {
+                    button {
+                        class: "foot-btn", r#type: "button",
+                        title: "{t.copy_modal_sub}",
+                        onclick: move |_| state.write().open_account_copy(),
+                        {icon("copy", "sm")}
+                        span { "{t.copy_all}" }
+                    }
+                }
+                button {
+                    class: "foot-btn", r#type: "button",
+                    onclick: move |_| state.write().open_sync_modal(),
+                    {icon("cloud", "sm")}
+                    span { "{t.sync_title}" }
+                    if sync_count > 0 {
+                        span { class: "foot-count", "{sync_count}" }
+                    }
+                }
                 button {
                     class: "foot-btn", r#type: "button",
                     onclick: move |_| state.write().open_backups(),

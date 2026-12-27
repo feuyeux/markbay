@@ -1,0 +1,183 @@
+{
+  "ci": "github",
+  "linker": null,
+  "lints": "beautiful-rust",
+  "updated_at": "2026-12-27T07:35:52Z",
+  "waivers": [
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/accounts.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/accounts.rs",
+      "reason": "Existing module exceeded the 800-line ceiling before ohmyrust adoption; splitting it is a separate behavior-preserving refactor deferred from this tooling change.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/codec.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/codec.rs",
+      "reason": "Existing module exceeded the 800-line ceiling before ohmyrust adoption; splitting it is a separate behavior-preserving refactor deferred from this tooling change.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/ops.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "crates/markbay-core/src/service.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/i18n.rs",
+      "reason": "Existing module exceeded the 800-line ceiling before ohmyrust adoption; splitting it is a separate behavior-preserving refactor deferred from this tooling change.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/i18n.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/accounts.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/accounts.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/copy.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/edit.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/movement.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/movement.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/search.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/selection.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/state/selection.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/dialogs.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/menus.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/menus.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/navigation.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/navigation.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T07:48:30Z",
+      "file": "src/ui/save.rs",
+      "reason": "The save and backup UI builds owned view-model strings and avatar URLs for closures; borrowing cleanup is deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/workspace.rs",
+      "reason": "Existing ownership-heavy code predates this gate; reducing clones needs a separate borrow-checker refactor deferred from this tooling-only change.",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/workspace.rs",
+      "reason": "Existing module exceeded the 800-line ceiling before ohmyrust adoption; splitting it is a separate behavior-preserving refactor deferred from this tooling change.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T07:45:00Z",
+      "file": "src/ui/workspace.rs",
+      "reason": "Existing two-state flag predates this gate; replacing it with a descriptive enum would change call sites and is deferred from this tooling-only change.",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-27T11:52:26Z",
+      "file": "crates/markbay-core/src/live_bridge.rs",
+      "reason": "The new live bridge module is a cohesive local protocol implementation; splitting after stabilization is tracked as a follow-up.",
+      "rule": "LARGE_FILE_LOC"
+    },
+    {
+      "added_at": "2026-12-27T11:52:26Z",
+      "file": "crates/markbay-core/src/live_bridge.rs",
+      "reason": "Tree conversion and WebSocket events intentionally own per-node values; borrow refactor is deferred after the live-sync protocol is stable.",
+      "rule": "CLONE_DENSITY"
+    }
+  ],
+  "workspace": true
+}

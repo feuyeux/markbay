@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: macos-aarch64
+            os: macos-15
+          - artifact: macos-x86_64
+            os: macos-15-intel
+          - artifact: linux-x86_64
+            os: ubuntu-22.04
+          - artifact: windows-x86_64
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libasound2-dev \
+            libudev-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            libglib2.0-dev \
+            libssl-dev \
+            librsvg2-dev \
+            pkg-config \
+            patchelf
+
+      - name: Resolve Dioxus CLI version
+        id: dx_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^name = "dioxus"$/ {getline; gsub(/^version = "/, ""); sub(/"$/, ""); print; exit}' Cargo.lock)
+          if [ -z "$version" ]; then
+            echo "::error::Could not find the dioxus package in Cargo.lock"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Dioxus CLI
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dioxus-cli-${{ steps.dx_version.outputs.version }}
+          key: dioxus-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.dx_version.outputs.version }}
+
+      - name: Install Dioxus CLI
+        shell: bash
+        env:
+          DX_VERSION: ${{ steps.dx_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/dioxus-cli-$DX_VERSION"
+          if [ ! -x "$root/bin/dx" ] && [ ! -x "$root/bin/dx.exe" ]; then
+            cargo install --locked dioxus-cli --version "$DX_VERSION" --root "$root"
+          fi
+          bin_dir="$root/bin"
+          if command -v cygpath >/dev/null 2>&1; then
+            bin_dir="$(cygpath -w "$bin_dir")"
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
+      - name: Build distribution artifacts
+        run: python scripts/build_dist.py
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: markbay-${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Assemble release assets
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: markbay-*
+          path: release
+          merge-multiple: true
+
+      - name: Build combined checksum file
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum MarkBay-* | sort -k 2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: markbay-release
+          path: release
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* \
+              --title "MarkBay $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

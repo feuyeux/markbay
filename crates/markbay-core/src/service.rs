@@ -79,6 +79,9 @@ pub struct SaveOutcome {
     /// adopt this as both baseline and staged state so rebased metadata and
     /// `sync_metadata` are never lost on a subsequent save.
     pub saved_file: Option<BookmarksFile>,
+    /// The change was written by the connected browser extension through
+    /// `chrome.bookmarks`, not by replacing the Bookmarks file on disk.
+    pub via_bridge: bool,
     pub error: Option<String>,
 }
 
@@ -205,6 +208,7 @@ fn failed(
         new_baseline_sha256: None,
         rebased: false,
         saved_file: None,
+        via_bridge: false,
         error: Some(error.into()),
     }
 }
@@ -227,19 +231,19 @@ fn save_one(
             None,
         );
     }
-    let Some(baseline) = target.baseline_sha256.as_deref() else {
-        return failed(
-            target,
-            "该账号没有可用的读取基线，无法安全保存；请重新加载账号后再试。",
-            None,
-        );
-    };
     let current_bytes = match fs::read(&target.bookmarks_path) {
         Ok(bytes) => bytes,
         Err(err) => return failed(target, format!("无法读取当前 Bookmarks 文件：{err}"), None),
     };
     let current_hash = sha256_hex(&current_bytes);
-    let rebased = current_hash != baseline;
+    let rebased = target.baseline_sha256.as_deref() != Some(current_hash.as_str());
+    if target.baseline_sha256.is_none() && target.base_file.is_none() {
+        return failed(
+            target,
+            "该账号没有可用的读取基线，无法安全保存；请重新加载账号后再试。",
+            None,
+        );
+    }
     let merged;
     let file_to_save = if rebased {
         // The browser usually rewrites Bookmarks when it closes (root names,
@@ -349,6 +353,10 @@ fn save_one(
     )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "verify_saved carries the rebased outcome flag already computed by save_one; an enum here would only rename a single boolean state."
+)]
 fn verify_saved(
     target: &SaveTarget,
     backup_path: PathBuf,
@@ -374,6 +382,7 @@ fn verify_saved(
         new_baseline_sha256: Some(new_baseline),
         rebased,
         saved_file: Some(saved_file),
+        via_bridge: false,
         error: None,
     }
 }
@@ -463,7 +472,7 @@ mod tests {
         let target = SaveTarget {
             account_id: "chrome:Default".to_string(),
             browser: Browser::Chrome,
-            bookmarks_path: path.clone(),
+            bookmarks_path: path,
             baseline_sha256: Some(baseline_sha),
             base_file: Some(baseline.into()),
             file: staged.into(),
@@ -509,6 +518,47 @@ mod tests {
             base_file: Some(file.clone().into()),
             file: file.into(),
         }
+    }
+
+    #[test]
+    fn replaced_account_saves_all_roots_and_backs_up_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = test_target(dir.path());
+        let original = fs::read(&target.bookmarks_path).unwrap();
+        let mut source = sample_file(
+            "Favorites bar",
+            "https://new.example/",
+            &crate::ops::new_guid(),
+        );
+        let link = source.roots.bookmark_bar.children.remove(0);
+        source.roots.synced.children.push(BookmarkNode::folder(
+            "5",
+            crate::ops::new_guid(),
+            "Mobile folder",
+            vec![link],
+        ));
+        source.roots.other.children.push(BookmarkNode::folder(
+            "6",
+            crate::ops::new_guid(),
+            "Empty",
+            vec![],
+        ));
+        crate::ops::TreeCopy::Replace
+            .apply(Arc::make_mut(&mut target.file), &source)
+            .unwrap();
+        let outcome = save_one(
+            &target,
+            BrowserRunning::default(),
+            &dir.path().join("backups"),
+            BrowserRunning::default,
+        );
+        assert!(outcome.ok, "{:?}", outcome.error);
+        let saved =
+            BookmarksFile::from_json_str(&fs::read_to_string(&target.bookmarks_path).unwrap())
+                .unwrap();
+        assert!(crate::ops::semantic_equal(&saved, &source));
+        assert_eq!(saved.roots.bookmark_bar.name, "Bar");
+        assert_eq!(fs::read(outcome.backup_path.unwrap()).unwrap(), original);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MarkBay · 收藏夹替换</title>
+<link rel="stylesheet" href="review.css">
+<main>
+  <header>MarkBay <span>浏览器内替换</span></header>
+  <h1 id="heading">检查当前浏览器的收藏夹</h1>
+  <p id="message" role="status" aria-live="polite"></p>
+  <section id="review" hidden>
+    <div id="source"></div>
+    <label for="targets">当前浏览器中与任务匹配的目标</label>
+    <select id="targets"></select>
+    <div id="summary"></div>
+    <p id="warning">请核对右上角的浏览器头像。扩展只能核对收藏夹内容，无法识别登录身份。此操作会删除目标原有书签和目录，开启同步后可能影响其他设备。</p>
+    <label><input type="checkbox" id="agree">我已确认当前窗口属于目标账号，同意替换所选收藏夹。</label>
+    <button id="apply" disabled>备份并完整替换</button>
+  </section>
+  <div class="tools">
+    <button id="reload">重新检查</button>
+    <button id="restore" hidden>恢复上次备份</button>
+  </div>
+  <footer>只操作当前浏览器配置文件。备份保存在本扩展中，移除扩展会同时删除备份。完成后请回到 MarkBay 重新扫描账号。</footer>
+</main>
+<script src="bookmarks.js"></script>
+<script src="review.js"></script>
+</html>

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "perform_reorder's after_target flag comes from DropPosition::Before/After, and both call sites state the placement explicitly."
+)]
+
 use super::*;
 
 impl AppState {
@@ -310,11 +315,15 @@ impl AppState {
         if idx >= rows.len() {
             return false;
         }
-        let next_idx = idx as i32 + delta;
-        if next_idx < 0 || next_idx >= rows.len() as i32 {
+        let Ok(delta) = isize::try_from(delta) else {
+            return false;
+        };
+        let Some(next_idx) = idx.checked_add_signed(delta) else {
+            return false;
+        };
+        if next_idx >= rows.len() {
             return false;
         }
-        let next_idx = next_idx as usize;
         let moved_id = rows[idx].id.clone();
         let Some(i) = self.current_index() else {
             return false;

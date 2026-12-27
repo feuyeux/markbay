@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "List and duplicate-group render helpers take view flags from the main workspace; grouping them into an options struct is deferred from lint adoption."
+)]
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -580,7 +585,10 @@ fn dup_group_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Row rendering takes element-specific view flags; grouping them into a struct would add ceremony without sharing reuse."
+)]
 fn row_view(
     st: &AppState,
     mut state: Signal<AppState>,
@@ -675,7 +683,7 @@ fn row_view(
     let c_edit = id.clone();
     let c_copy_to = id.clone();
     let c_url_copy = url_value.clone();
-    let c_key = id.clone();
+    let c_key = id;
     let rename_value = renaming_value.unwrap_or_default();
     let can_open_url =
         !is_folder && (url_value.starts_with("http://") || url_value.starts_with("https://"));

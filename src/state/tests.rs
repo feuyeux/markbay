@@ -1,3 +1,11 @@
+#![allow(
+    clippy::allow_attributes,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Unit tests assert fixture invariants by panicking or unwrapping; these allowances are scoped to this test module only."
+)]
+
 use super::*;
 use markbay_core::model::BookmarkRoots;
 use serde_json::Map;
@@ -99,6 +107,10 @@ fn loaded_accounts() -> Vec<AccountState> {
             has_bookmarks: true,
             signed_in: true,
             last_active: 0.0,
+            avatar: None,
+            browser_sync: false,
+            account_bookmarks: false,
+            sync_enabled: false,
         };
         AccountState::new(LoadedAccount {
             info,
@@ -136,6 +148,8 @@ fn state_with_accounts() -> AppState {
         drag: None,
         running: BrowserRunning::default(),
         data_dir: PathBuf::from("C:/fixture/data"),
+        live_connected: HashSet::new(),
+        live_error: None,
         warnings: Vec::new(),
         warnings_dismissed: false,
         history: Vec::new(),
@@ -228,6 +242,7 @@ fn copy_to_multiple_targets_is_one_undo_step() {
     let mut state = state_with_accounts();
     state.selection.insert("2".to_string());
     state.open_copy_dialog();
+    state.copy_set_mode(CopyMode::Folder);
     state.copy_check_all(true);
     let views = match &state.modal {
         Some(Modal::Copy(dialog)) => state.copy_views(dialog),
@@ -373,6 +388,7 @@ fn account_switcher_and_discard_work() {
 fn rebased_save_outcome_updates_loaded_and_staged_file() {
     let mut state = state_with_accounts();
     let target_id = state.accounts[0].id().to_string();
+    state.accounts[0].loaded.info.sync_enabled = true;
     let mut rebased_file = state.accounts[0].staged.as_deref().unwrap().clone();
     rebased_file.sync_metadata = Some("synced-v2".to_string());
     rebased_file.roots.bookmark_bar.name = "书签栏".to_string();
@@ -383,13 +399,14 @@ fn rebased_save_outcome_updates_loaded_and_staged_file() {
     state.accounts[0].dirty = 2;
 
     let outcome = service::SaveOutcome {
-        account_id: target_id.clone(),
+        account_id: target_id,
         label: state.accounts[0].label(),
         ok: true,
         backup_path: None,
         new_baseline_sha256: Some("new-hash".to_string()),
         rebased: true,
         saved_file: Some(rebased_file.clone()),
+        via_bridge: false,
         error: None,
     };
     state.apply_save_outcomes(vec![outcome]);
@@ -403,6 +420,10 @@ fn rebased_save_outcome_updates_loaded_and_staged_file() {
         Some(&rebased_file)
     );
     assert_eq!(state.accounts[0].staged.as_deref(), Some(&rebased_file));
+    let Some(Modal::Saved(dialog)) = &state.modal else {
+        panic!("a successful save must open the saved dialog");
+    };
+    assert!(dialog.sync_saved);
 }
 
 #[test]
@@ -431,6 +452,7 @@ fn partial_save_preserves_history_for_failed_accounts() {
             new_baseline_sha256: Some("saved-0".to_string()),
             rebased: false,
             saved_file: Some(saved_a0),
+            via_bridge: false,
             error: None,
         },
         service::SaveOutcome {
@@ -441,6 +463,7 @@ fn partial_save_preserves_history_for_failed_accounts() {
             new_baseline_sha256: None,
             rebased: false,
             saved_file: None,
+            via_bridge: false,
             error: Some("failed".to_string()),
         },
     ]);
@@ -462,6 +485,7 @@ fn batch_copy_matches_preview_across_folders_and_undo_redo() {
     let id = state.accounts[1].id().to_owned();
     state.open_copy_dialog_for(&["2".into(), "8".into(), "6".into()]);
     state.copy_toggle_target(&id);
+    state.copy_set_mode(CopyMode::Folder);
     state.copy_set_folder(&id, "9".into());
     let Some(Modal::Copy(dialog)) = &state.modal else {
         panic!()
@@ -509,4 +533,306 @@ fn saving_is_exclusive_and_shares_the_draft() {
     state.close_modal();
     assert!(matches!(state.modal, Some(Modal::Saving)));
     assert!(state.begin_save().is_none());
+}
+
+#[test]
+fn cloud_sync_modal_opens_from_the_menu_state_and_closes() {
+    let mut state = state_with_accounts();
+    state.accounts[0].loaded.info.sync_enabled = true;
+    state.open_sync_modal();
+    assert!(matches!(state.modal, Some(Modal::Sync)));
+    assert!(state.menu.is_none());
+    assert_eq!(
+        state
+            .accounts
+            .iter()
+            .filter(|account| account.loaded.info.sync_enabled)
+            .count(),
+        1
+    );
+    state.close_modal();
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn selection_keeps_shared_ancestors_order_and_duplicate_urls_across_roots() {
+    let mut state = state_with_accounts();
+    state.open_copy_dialog_for(&["8".into(), "4".into(), "3".into(), "5".into()]);
+    state.copy_set_browser(Some(Browser::Edge));
+    state.copy_check_all(true);
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    assert!(dialog.mode == CopyMode::Tree(ops::TreeCopy::Append));
+    let views = state.copy_views(dialog);
+    assert_eq!(views.len(), 1);
+    assert_eq!((views[0].added, views[0].skipped), (5, 0));
+    state.confirm_copy();
+    let file = state.accounts[2].staged.as_deref().unwrap();
+    let bar = &file.roots.bookmark_bar.children;
+    assert_eq!(bar.len(), 5);
+    assert_eq!(bar[3].name, "Rust");
+    assert_eq!(bar[3].children.len(), 2);
+    assert_eq!(bar[3].children[0].url, bar[0].children[0].url);
+    assert_eq!(bar[3].children[1].url, bar[0].children[1].url);
+    assert_eq!(bar[4].name, "空文件夹");
+    assert_eq!(file.roots.other.children.len(), 2);
+    assert_eq!(state.accounts[0].staged.as_deref(), Some(&sample_file()));
+    assert_eq!(state.accounts[1].dirty, 0);
+}
+
+#[test]
+fn full_replacement_reviews_all_targets_then_undo_restores_existing_drafts() {
+    let mut state = state_with_accounts();
+    state.accounts[1]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.accounts[1].dirty = 1;
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .synced
+        .children
+        .push(node("10", "old", "folder", None, vec![]));
+    let previous = [
+        state.accounts[1].staged.clone(),
+        state.accounts[2].staged.clone(),
+    ];
+    state.selection.insert("6".into());
+    state.search = "MDN".into();
+    state.open_account_copy();
+    state.copy_set_mode(CopyMode::Tree(ops::TreeCopy::Replace));
+    state.copy_check_all(true);
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    let views = state.copy_views(dialog);
+    assert_eq!((views[0].removed, views[0].added), (5, 6));
+    assert_eq!((views[1].removed, views[1].added), (7, 6));
+    state.copy_set_filter("Chrome".into());
+    state.confirm_copy();
+    let Some(Modal::Confirm(review)) = &state.modal else {
+        panic!()
+    };
+    assert!(review.body.contains("Edge"));
+    assert!(review.body.contains("Chrome · 个人"));
+    assert!(review.body.contains(&state.lang.count_dirty(1)));
+    assert_eq!(state.dirty_total(), 1);
+    assert!(state.history.is_empty());
+    state.confirm_action();
+    assert_eq!(state.history.len(), 1);
+    assert!(state.modal.is_none());
+    assert_eq!(state.accounts[0].dirty, 0);
+    for account in &state.accounts[1..] {
+        assert!(ops::semantic_equal(
+            account.staged.as_deref().unwrap(),
+            &sample_file()
+        ));
+    }
+    state.undo();
+    assert_eq!(state.dirty_total(), 1);
+    for (target, old) in state.accounts[1..].iter().zip(previous) {
+        assert_eq!(target.staged, old);
+    }
+    state.redo();
+    state.open_save_dialog();
+    let saves = state.begin_save().unwrap();
+    assert_eq!(saves.len(), 2);
+    assert_eq!(saves[0].browser, Browser::Chrome);
+    assert_eq!(saves[1].browser, Browser::Edge);
+}
+
+#[test]
+fn empty_edge_source_warns_before_clearing_and_skips_read_only_accounts() {
+    let mut state = state_with_accounts();
+    state.switch_account("edge:Default");
+    state.accounts[1].loaded.read_only = true;
+    for root in state.accounts[2].draft_mut().unwrap().roots.in_order_mut() {
+        root.children.clear();
+    }
+    for cancel in [true, false] {
+        state.open_account_copy();
+        state.copy_set_mode(CopyMode::Tree(ops::TreeCopy::Replace));
+        state.copy_check_all(true);
+        let Some(Modal::Copy(dialog)) = &state.modal else {
+            panic!()
+        };
+        assert_eq!(dialog.targets.len(), 1);
+        state.confirm_copy();
+        let Some(Modal::Confirm(review)) = &state.modal else {
+            panic!()
+        };
+        assert!(review
+            .body
+            .contains(crate::i18n::tr(state.lang).copy_empty_warning));
+        if cancel {
+            state.close_modal();
+            assert_eq!(state.dirty_total(), 0);
+        } else {
+            state.confirm_action();
+        }
+    }
+    assert_eq!(state.accounts[0].staged.as_deref().unwrap().node_count(), 3);
+    assert_eq!(state.accounts[0].dirty, 6);
+    assert_eq!(state.accounts[1].staged.as_deref(), Some(&sample_file()));
+    state.undo();
+    assert_eq!(state.accounts[0].staged.as_deref(), Some(&sample_file()));
+}
+
+#[test]
+fn edge_to_chrome_replacement_skips_identical_trees_and_respects_save_guard() {
+    let mut state = state_with_accounts();
+    state.switch_account("edge:Default");
+    state.accounts[0]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .bookmark_bar
+        .children
+        .swap(0, 1);
+    state.running.chrome = true;
+    state.open_cross_browser_copy();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    state.confirm_action();
+    assert!(ops::semantic_equal(
+        state.accounts[0].staged.as_deref().unwrap(),
+        &sample_file()
+    ));
+    assert_eq!(state.accounts[1].dirty, 0);
+    assert_eq!(state.accounts[2].dirty, 0);
+    state.open_save_dialog();
+    assert!(state.begin_save().is_none());
+    state.running.chrome = false;
+    let targets = state.begin_save().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].account_id, "chrome:Default");
+}
+
+#[test]
+fn chrome_to_edge_shortcut_only_replaces_checked_edge_profiles() {
+    let mut state = state_with_accounts();
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.open_cross_browser_copy();
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    assert_eq!(dialog.browser_filter, Some(Browser::Edge));
+    assert!(dialog.mode == CopyMode::Tree(ops::TreeCopy::Replace));
+    assert_eq!(dialog.target_count(None), 2);
+    assert_eq!(dialog.target_count(Some(Browser::Edge)), 1);
+    assert!(dialog.targets.iter().all(|target| !target.checked));
+    state.copy_check_all(true);
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    assert!(dialog
+        .targets
+        .iter()
+        .all(|t| t.checked == (t.browser == Browser::Edge)));
+    state.confirm_copy();
+    assert!(matches!(state.modal, Some(Modal::Confirm(_))));
+    state.confirm_action();
+    assert!(ops::semantic_equal(
+        state.accounts[2].staged.as_deref().unwrap(),
+        &sample_file()
+    ));
+    assert_eq!(state.changed_accounts(), vec![(2, 11)]);
+}
+
+#[test]
+fn replacement_from_a_single_selected_link_always_copies_the_full_source() {
+    let mut state = state_with_accounts();
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .bookmark_bar
+        .children
+        .clear();
+    state.open_copy_dialog_for(&["6".into()]);
+    state.copy_set_browser(Some(Browser::Edge));
+    state.copy_check_all(true);
+    for (mode, links) in [
+        (ops::TreeCopy::Replace, 4),
+        (ops::TreeCopy::Append, 1),
+        (ops::TreeCopy::Replace, 4),
+    ] {
+        state.copy_set_mode(CopyMode::Tree(mode));
+        let Some(Modal::Copy(dialog)) = &state.modal else {
+            panic!()
+        };
+        assert_eq!(dialog.tree().link_count(), links);
+    }
+    state.confirm_copy();
+    state.confirm_action();
+    assert!(ops::semantic_equal(
+        state.accounts[2].staged.as_deref().unwrap(),
+        &sample_file()
+    ));
+}
+
+#[test]
+fn unavailable_edge_targets_do_not_fall_back_to_chrome() {
+    let mut state = state_with_accounts();
+    state.accounts[2].loaded.read_only = true;
+    state.open_cross_browser_copy();
+    state.copy_check_all(true);
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    assert_eq!(dialog.target_count(dialog.browser_filter), 0);
+    assert!(state.copy_views(dialog).is_empty());
+    state.copy_set_browser(None);
+    state.copy_check_all(true);
+    state.copy_set_browser(Some(Browser::Edge));
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!()
+    };
+    assert!(dialog.targets.iter().all(|target| !target.checked));
+}
+
+#[test]
+fn live_connected_replacement_skips_quit_guard_and_opens_save_dialog() {
+    let mut state = state_with_accounts();
+    state.live_connected.insert("edge:Default".to_string());
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.open_cross_browser_copy();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    state.confirm_action();
+    assert!(matches!(state.modal, Some(Modal::Save(_))));
+    state.running.edge = true;
+    assert!(state.blocked_browsers().is_empty());
+    assert!(state.begin_save().is_some());
+}
+
+#[test]
+fn mixed_live_and_local_dirty_accounts_can_begin_save() {
+    let mut state = state_with_accounts();
+    state.accounts[0].dirty = 1;
+    state.accounts[2].dirty = 1;
+    state.running.chrome = true;
+    state.live_connected.insert("edge:Default".to_string());
+    state.modal = Some(Modal::Save(SaveDialog { error: None }));
+    let targets = state.begin_save().expect("live target should allow save");
+    assert!(targets.iter().any(|t| t.account_id == "edge:Default"));
+    assert!(targets.iter().any(|t| t.account_id == "chrome:Default"));
 }

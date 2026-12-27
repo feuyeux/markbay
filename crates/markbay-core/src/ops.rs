@@ -237,7 +237,7 @@ pub struct CopyStats {
 
 /// Preview and execution traverse the same nodes. Only execution allocates identities.
 struct CopyBatch {
-    seen: HashSet<String>,
+    seen: Option<HashSet<String>>,
     stats: CopyStats,
     next_id: Option<u64>,
 }
@@ -247,7 +247,7 @@ impl CopyBatch {
         let mut seen = HashSet::new();
         collect_subtree_urls(folder, &mut seen);
         Self {
-            seen,
+            seen: Some(seen),
             stats: CopyStats::default(),
             next_id,
         }
@@ -256,7 +256,11 @@ impl CopyBatch {
     fn visit(&mut self, source: &BookmarkNode) -> Option<BookmarkNode> {
         if source.is_link() {
             let url = source.url.as_deref().unwrap_or_default();
-            if !self.seen.insert(canonical_url(url)) {
+            if self
+                .seen
+                .as_mut()
+                .is_some_and(|seen| !seen.insert(canonical_url(url)))
+            {
                 self.stats.skipped += 1;
                 return None;
             }
@@ -325,6 +329,86 @@ pub fn copy_nodes_to_folder(
     Ok(batch.stats)
 }
 
+/// Keep selected subtrees and the paths leading to them, in source order.
+/// Each ancestor appears once, even when multiple siblings are selected.
+pub fn retain_selection(file: &mut BookmarksFile, ids: &[String]) {
+    fn keep(node: &mut BookmarkNode, ids: &HashSet<&str>) -> bool {
+        if ids.contains(node.id.as_str()) {
+            return true;
+        }
+        node.children.retain_mut(|child| keep(child, ids));
+        !node.children.is_empty()
+    }
+    let selected = ids.iter().map(String::as_str).collect();
+    for root in file.roots.in_order_mut() {
+        keep(root, &selected);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeCopy {
+    Append,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeChanges {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl TreeCopy {
+    pub fn preview(self, target: &BookmarksFile, source: &BookmarksFile) -> TreeChanges {
+        if self == Self::Replace && semantic_equal(target, source) {
+            return TreeChanges::default();
+        }
+        TreeChanges {
+            added: source.node_count() - source.roots_in_order().len(),
+            removed: if self == Self::Replace {
+                target.node_count() - target.roots_in_order().len()
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Pair permanent roots by role, never by localized name or profile-specific ID.
+    /// Keep the destination file, root identities and sync metadata. Allocate fresh
+    /// identities across all three roots without canonicalizing or dropping URLs.
+    pub fn apply(
+        self,
+        target: &mut BookmarksFile,
+        source: &BookmarksFile,
+    ) -> Result<TreeChanges, String> {
+        let changes = self.preview(target, source);
+        if changes == TreeChanges::default() {
+            return Ok(changes);
+        }
+        let max = max_node_id(target);
+        if changes.added as u64 > crate::codec::MAX_NODE_ID.saturating_sub(max) {
+            return Err("目标账号没有足够的可用书签 ID。".into());
+        }
+        let mut batch = CopyBatch {
+            seen: None,
+            stats: CopyStats::default(),
+            next_id: Some(max.saturating_add(1)),
+        };
+        for (dest, src) in target
+            .roots
+            .in_order_mut()
+            .into_iter()
+            .zip(source.roots_in_order())
+        {
+            if self == Self::Replace {
+                dest.children.clear();
+            }
+            dest.children
+                .extend(src.children.iter().filter_map(|node| batch.visit(node)));
+        }
+        Ok(changes)
+    }
+}
+
 /// Semantic bookmark tree used for comparisons and metadata-only rebasing.
 /// Root names (which Chromium localizes), IDs/GUIDs, dates and all extra fields
 /// are deliberately excluded. Names, URLs, hierarchy and sibling order are kept.
@@ -379,7 +463,19 @@ pub fn semantic_roots(file: &BookmarksFile) -> [Vec<SemanticNode>; 3] {
 
 /// True when two files have the same bookmark names/URLs/hierarchy/order.
 pub fn semantic_equal(a: &BookmarksFile, b: &BookmarksFile) -> bool {
-    semantic_roots(a) == semantic_roots(b)
+    fn same_children(a: &BookmarkNode, b: &BookmarkNode) -> bool {
+        a.children.len() == b.children.len()
+            && a.children.iter().zip(&b.children).all(|(left, right)| {
+                left.kind == right.kind
+                    && left.name == right.name
+                    && left.url == right.url
+                    && same_children(left, right)
+            })
+    }
+    a.roots_in_order()
+        .into_iter()
+        .zip(b.roots_in_order())
+        .all(|(left, right)| same_children(left, right))
 }
 
 /// Re-apply MarkBay's semantic edits on top of browser-normalized metadata.

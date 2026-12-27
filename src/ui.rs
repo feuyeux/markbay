@@ -5,6 +5,7 @@
 //! All edits live in staged in-memory clones inside `state::AppState`; only
 //! `markbay_core::service::save_targets` ever writes browser files.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::spawn_blocking;
 
@@ -23,6 +24,8 @@ mod keyboard;
 mod menus;
 mod navigation;
 mod save;
+mod sync;
+mod transfer;
 mod workspace;
 
 use confirm::{modal_confirm, modal_help};
@@ -31,6 +34,7 @@ use keyboard::{key_shortcut, search_keydown};
 use menus::{menu_layer, toast_view};
 use navigation::{account_rail, empty_workspace, sidebar, topbar};
 use save::{modal_backups, modal_save, modal_saved};
+use sync::modal_sync;
 use workspace::main_area;
 
 const CSS: &str = include_str!("../assets/main.css");
@@ -226,16 +230,32 @@ pub fn App() -> Element {
             let Ok(running) = spawn_blocking(browser_running).await else {
                 continue;
             };
-            let need_running = state.read().running != running;
-            let need_toast = state
-                .read()
-                .toast_expires
-                .map(|expires| Instant::now() >= expires)
-                .unwrap_or(false);
-            if need_running || need_toast {
+            let live_hints = {
+                let s = state.read();
+                crate::live::hints_from_state(&s)
+            };
+            crate::live::refresh_accounts(live_hints);
+            crate::live::poll_idle();
+            let connected = crate::live::connected_accounts();
+            let live_error = crate::live::start_error();
+            let (need_running, need_toast, need_live) = {
+                let s = state.read();
+                (
+                    s.running != running,
+                    s.toast_expires
+                        .map(|expires| Instant::now() >= expires)
+                        .unwrap_or(false),
+                    s.live_connected != connected || s.live_error != live_error,
+                )
+            };
+            if need_running || need_toast || need_live {
                 let mut s = state.write();
                 if need_running {
                     s.running = running;
+                }
+                if need_live {
+                    s.live_connected = connected;
+                    s.live_error = live_error;
                 }
                 s.expire_toast_if_needed();
             }
@@ -334,5 +354,22 @@ fn browser_icon(browser: Browser, extra: &str) -> Element {
     match browser {
         Browser::Chrome => icon("chrome", &format!("b-ic chrome {extra}")),
         Browser::Edge => icon("edge", &format!("b-ic edge {extra}")),
+    }
+}
+
+/// Show the browser's cached real account picture when one exists, otherwise
+/// fall back to the colored initial built by the surrounding avatar element.
+fn avatar_face(data_url: Option<Arc<str>>, initial: &str) -> Element {
+    if let Some(src) = data_url {
+        rsx! {
+            img {
+                class: "avatar-img",
+                src: "{src}",
+                alt: "",
+                draggable: "false",
+            }
+        }
+    } else {
+        rsx! { "{initial}" }
     }
 }

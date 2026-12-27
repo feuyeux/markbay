@@ -1,3 +1,8 @@
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "row_click mirrors the DOM ctrl/shift modifiers and handles them together; a bespoke enum would duplicate browser semantics."
+)]
+
 use super::*;
 
 impl AppState {
@@ -194,7 +199,10 @@ impl AppState {
         if rows.is_empty() {
             return;
         }
-        let last = rows.len() as i32 - 1;
+        let last = rows.len() - 1;
+        let Ok(delta) = isize::try_from(delta) else {
+            return;
+        };
         let next = match self.focus {
             None => {
                 if delta >= 0 {
@@ -203,8 +211,8 @@ impl AppState {
                     last
                 }
             }
-            Some(cur) => (cur as i32 + delta).clamp(0, last),
-        } as usize;
+            Some(cur) => cur.saturating_add_signed(delta).min(last),
+        };
         self.focus = Some(next);
         self.after_render_js(js_scroll_focus());
     }
@@ -217,10 +225,13 @@ impl AppState {
         if rows.is_empty() {
             return;
         }
-        let last = rows.len() as i32 - 1;
+        let last = rows.len() - 1;
+        let Ok(delta) = isize::try_from(delta) else {
+            return;
+        };
         let cur = self.focus.unwrap_or(0);
         let anchor = self.last_click.unwrap_or(cur).min(rows.len() - 1);
-        let next = (cur as i32 + delta).clamp(0, last) as usize;
+        let next = cur.saturating_add_signed(delta).min(last);
         let (start, end) = if anchor <= next {
             (anchor, next)
         } else {

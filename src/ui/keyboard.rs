@@ -123,12 +123,10 @@ pub(super) fn key_shortcut(mut state: Signal<AppState>, evt: KeyboardEvent) {
                 state.write().open_copy_dialog();
                 return;
             }
-            "c" => {
-                if !state.read().selection.is_empty() {
-                    evt.prevent_default();
-                    state.write().copy_selected_urls();
-                    return;
-                }
+            "c" if !state.read().selection.is_empty() => {
+                evt.prevent_default();
+                state.write().copy_selected_urls();
+                return;
             }
             "m" if shift => {
                 evt.prevent_default();
@@ -198,17 +196,13 @@ pub(super) fn key_shortcut(mut state: Signal<AppState>, evt: KeyboardEvent) {
                 state.write().move_focus(-1);
             }
         }
-        Key::Enter => {
-            if state.read().focus.is_some() {
-                evt.prevent_default();
-                state.write().open_focused();
-            }
+        Key::Enter if state.read().focus.is_some() => {
+            evt.prevent_default();
+            state.write().open_focused();
         }
-        Key::Character(ref c) if c == " " => {
-            if state.read().focus.is_some() {
-                evt.prevent_default();
-                state.write().toggle_focus_selection();
-            }
+        Key::Character(ref c) if c == " " && state.read().focus.is_some() => {
+            evt.prevent_default();
+            state.write().toggle_focus_selection();
         }
         Key::Character(ref c) if c == "?" => {
             evt.prevent_default();
