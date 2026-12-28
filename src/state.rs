@@ -352,6 +352,9 @@ pub struct AppState {
     pub live_error: Option<String>,
     pub pending_sync: Vec<SyncRequest>,
     pub sync_tick: u64,
+    /// Monotonic counter bumped whenever account baselines/trees change so the
+    /// background bridge poll only recomputes account digests when needed.
+    pub hints_epoch: u64,
     pub warnings: Vec<String>,
     pub warnings_dismissed: bool,
     pub history: Vec<HistEntry>,
@@ -415,6 +418,7 @@ impl AppState {
             live_error: crate::live::start_error(),
             pending_sync: Vec::new(),
             sync_tick: 0,
+            hints_epoch: 1,
             warnings: snapshot.warnings,
             warnings_dismissed: false,
             history: Vec::new(),

@@ -770,14 +770,15 @@ pub fn is_extension_installed_in_profile(profile_dir: &Path) -> bool {
 /// Must only be called while the owning browser is NOT running. Returns the
 /// number of profiles updated.
 pub fn propagate_extension_to_profiles(donor_dirs: &[PathBuf], target_dirs: &[PathBuf]) -> usize {
-    struct Donor {
+    struct Donor<'a> {
+        dir: &'a Path,
         file_name: &'static str,
         ext_val: serde_json::Value,
         ext_mac: Option<serde_json::Value>,
         dev_mac: Option<serde_json::Value>,
     }
 
-    let mut donor: Option<Donor> = None;
+    let mut donor: Option<Donor<'_>> = None;
     for dir in donor_dirs {
         for file_name in ["Preferences", "Secure Preferences"] {
             let path = dir.join(file_name);
@@ -802,6 +803,7 @@ pub fn propagate_extension_to_profiles(donor_dirs: &[PathBuf], target_dirs: &[Pa
                 .pointer("/protection/macs/extensions/ui/developer_mode")
                 .cloned();
             donor = Some(Donor {
+                dir,
                 file_name,
                 ext_val,
                 ext_mac,
@@ -820,6 +822,9 @@ pub fn propagate_extension_to_profiles(donor_dirs: &[PathBuf], target_dirs: &[Pa
 
     let mut updated = 0usize;
     for dir in target_dirs {
+        if dir.as_path() == donor.dir {
+            continue;
+        }
         let path = dir.join(donor.file_name);
         let Ok(bytes) = fs::read(&path) else {
             continue;
@@ -1434,5 +1439,63 @@ mod tests {
             }
             other => panic!("expected TreeApplied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn propagate_extension_clones_registration_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let donor = tmp.path().join("Default");
+        let target = tmp.path().join("Profile 1");
+        fs::create_dir_all(&donor).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let donor_doc = json!({
+            "extensions": {
+                "settings": {
+                    EXTENSION_ID: {
+                        "path": "/tmp/MarkBay-Bridge",
+                        "disable_reasons": []
+                    }
+                },
+                "ui": { "developer_mode": true }
+            },
+            "protection": {
+                "macs": {
+                    "extensions": {
+                        "settings": { EXTENSION_ID: "EXT_MAC" },
+                        "ui": { "developer_mode": "DEV_MAC" }
+                    }
+                }
+            }
+        });
+        fs::write(donor.join("Preferences"), donor_doc.to_string()).unwrap();
+        fs::write(target.join("Preferences"), json!({}).to_string()).unwrap();
+
+        let donors = vec![donor.clone()];
+        let targets = vec![donor, target.clone()];
+        assert_eq!(propagate_extension_to_profiles(&donors, &targets), 1);
+        // Second call is a no-op because target is already enabled with developer_mode.
+        assert_eq!(propagate_extension_to_profiles(&donors, &targets), 0);
+
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(target.join("Preferences")).unwrap()).unwrap();
+        assert_eq!(
+            written.pointer(&format!("/extensions/settings/{EXTENSION_ID}/path")),
+            Some(&json!("/tmp/MarkBay-Bridge"))
+        );
+        assert_eq!(
+            written.pointer("/extensions/ui/developer_mode"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            written.pointer(&format!(
+                "/protection/macs/extensions/settings/{EXTENSION_ID}"
+            )),
+            Some(&json!("EXT_MAC"))
+        );
+        assert_eq!(
+            written.pointer("/protection/macs/extensions/ui/developer_mode"),
+            Some(&json!("DEV_MAC"))
+        );
     }
 }

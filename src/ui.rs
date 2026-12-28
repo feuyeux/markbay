@@ -462,23 +462,31 @@ pub fn App() -> Element {
 
     // Background poll: live bridge connection status, remote browser edits & toast expiry.
     use_future(move || async move {
+        let mut last_hints_epoch = 0u64;
         loop {
             let fast = {
-                let s = state.read();
+                let s = state.peek();
                 matches!(s.modal, Some(Modal::Sync | Modal::Copy(_)))
             };
             tokio::time::sleep(Duration::from_millis(if fast { 450 } else { 1000 })).await;
-            let live_hints = {
-                let s = state.read();
-                crate::live::hints_from_state(&s)
+            let hints_update = {
+                let s = state.peek();
+                if s.hints_epoch != last_hints_epoch {
+                    Some((s.hints_epoch, crate::live::hints_from_state(&s)))
+                } else {
+                    None
+                }
             };
-            crate::live::refresh_accounts(live_hints);
+            if let Some((epoch, live_hints)) = hints_update {
+                last_hints_epoch = epoch;
+                crate::live::refresh_accounts(live_hints);
+            }
             crate::live::poll_idle();
             let connected = crate::live::connected_accounts();
             let live_error = crate::live::start_error();
             let remote_updates = crate::live::drain_remote_updates();
             let (need_toast, need_live) = {
-                let s = state.read();
+                let s = state.peek();
                 (
                     s.toast_expires
                         .map(|expires| Instant::now() >= expires)

@@ -157,6 +157,7 @@ fn state_with_accounts() -> AppState {
         live_error: None,
         pending_sync: Vec::new(),
         sync_tick: 0,
+        hints_epoch: 1,
         warnings: Vec::new(),
         warnings_dismissed: false,
         history: Vec::new(),

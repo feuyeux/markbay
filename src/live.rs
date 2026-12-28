@@ -32,7 +32,6 @@ struct Runtime {
 static RUNTIME: OnceLock<Mutex<Option<Runtime>>> = OnceLock::new();
 static START_ERROR: OnceLock<String> = OnceLock::new();
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
-static ACCOUNT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 static DISK_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_BACKUPS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 static PROFILE_DIRS: OnceLock<Mutex<HashMap<Browser, Vec<std::path::PathBuf>>>> = OnceLock::new();
@@ -238,17 +237,6 @@ pub fn drain_remote_updates() -> Vec<(String, ScopeSnapshots)> {
     runtime.remote_updates.drain().collect()
 }
 
-fn account_lock(account_id: &str) -> Arc<Mutex<()>> {
-    let map = ACCOUNT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut guard) = map.lock() else {
-        return Arc::new(Mutex::new(()));
-    };
-    guard
-        .entry(account_id.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BackupPolicy {
     Throttled,
@@ -302,31 +290,27 @@ pub struct BatchApplyOutcome {
 
 /// Apply a batch of `SyncRequest`s cleanly without lock contention or repeated
 /// browser restarts:
-/// - Connected accounts are pushed through `MarkBay-Bridge` immediately.
+/// - Connected accounts are pipelined through `MarkBay-Bridge` in parallel.
 /// - Disconnected accounts are grouped by browser so each browser is quit once,
 ///   all its target profiles are written in one `service::save_targets` pass,
-///   and the browser is relaunched once afterwards.
+///   `MarkBay-Bridge` is propagated to all profiles of that browser, and the
+///   browser is relaunched once afterwards.
 pub fn apply_batch_blocking(
     data_dir: &Path,
     requests: Vec<crate::state::SyncRequest>,
 ) -> Vec<BatchApplyOutcome> {
-    let mut outcomes: Vec<BatchApplyOutcome> = Vec::with_capacity(requests.len());
+    let mut bridge_reqs: Vec<crate::state::SyncRequest> = Vec::new();
     let mut disk_by_browser: HashMap<Browser, Vec<crate::state::SyncRequest>> = HashMap::new();
 
     for req in requests {
         if is_connected(&req.account_id) {
-            let account_id = req.account_id.clone();
-            let edit_seq = req.edit_seq;
-            let result = apply_bridge_one(&req, data_dir);
-            outcomes.push(BatchApplyOutcome {
-                account_id,
-                edit_seq,
-                result,
-            });
+            bridge_reqs.push(req);
         } else {
             disk_by_browser.entry(req.browser).or_default().push(req);
         }
     }
+
+    let mut outcomes = apply_bridge_batch(data_dir, &bridge_reqs);
 
     if disk_by_browser.is_empty() {
         return outcomes;
@@ -347,122 +331,69 @@ pub fn apply_batch_blocking(
     };
 
     for (browser, reqs) in disk_by_browser {
-        let was_running = guard::browser_running().is_running(browser);
-        let exe_hint = if was_running {
-            let hint = guard::capture_browser_exe(browser);
-            if let Err(err) = guard::quit_browser(browser) {
-                for req in reqs {
-                    outcomes.push(BatchApplyOutcome {
-                        account_id: req.account_id,
-                        edit_seq: req.edit_seq,
-                        result: Err(err.clone()),
-                    });
-                }
-                continue;
-            }
-            hint
-        } else {
-            None
-        };
-
-        let targets: Vec<SaveTarget> = reqs
-            .iter()
-            .map(|req| SaveTarget {
-                account_id: req.account_id.clone(),
-                browser: req.browser,
-                bookmarks_path: req.bookmarks_path.clone(),
-                baseline_sha256: req.baseline_sha256.clone(),
-                base_file: req.base_file.clone(),
-                file: Arc::clone(&req.desired),
-            })
-            .collect();
-        let save_outcomes = service::save_targets(&targets, BrowserRunning::default(), data_dir);
-
-        // While the browser is cleanly closed, automatically propagate
-        // MarkBay-Bridge from any installed Chrome/Edge profile into all
-        // profiles of this browser so future edits take effect live.
-        let targets = profile_dirs_for(browser);
-        if !targets.is_empty() {
-            let donors = donor_dirs_preferring(browser);
-            let _ = markbay_core::live_bridge::propagate_extension_to_profiles(&donors, &targets);
-        }
-
-        if was_running {
-            let _ = guard::launch_browser(browser, exe_hint.as_deref());
-        }
-
-        // After relaunch, wait briefly for any newly-propagated open profiles
-        // to connect over MarkBay-Bridge and replay the desired tree via
-        // `chrome.bookmarks` so Cloud Sync records deletions permanently.
-        let mut bridge_replayed: HashMap<String, LiveApplyResult> = HashMap::new();
-        if was_running {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut pending_ids: HashSet<String> =
-                reqs.iter().map(|r| r.account_id.clone()).collect();
-            while !pending_ids.is_empty() && Instant::now() < deadline {
-                poll_idle();
-                let ready: Vec<String> = pending_ids
-                    .iter()
-                    .filter(|id| is_connected(id))
-                    .cloned()
-                    .collect();
-                for id in ready {
-                    pending_ids.remove(&id);
-                    if let Some(req) = reqs.iter().find(|r| r.account_id == id) {
-                        if let Ok(applied) = apply_bridge_one(req, data_dir) {
-                            bridge_replayed.insert(id, applied);
-                        }
-                    }
-                }
-                if !pending_ids.is_empty() {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        }
-
-        for (req, save_out) in reqs.into_iter().zip(save_outcomes) {
-            let result = if let Some(applied) = bridge_replayed.remove(&req.account_id) {
-                Ok(applied)
-            } else if save_out.ok {
-                Ok(LiveApplyResult {
-                    file: save_out
-                        .saved_file
-                        .unwrap_or_else(|| (*req.desired).clone()),
-                    baseline_sha256: save_out.new_baseline_sha256,
-                    backed_up: save_out.backup_path.is_some(),
-                })
-            } else {
-                Err(save_out
-                    .error
-                    .unwrap_or_else(|| "写入浏览器书签失败，请重试。".to_string()))
-            };
-            outcomes.push(BatchApplyOutcome {
-                account_id: req.account_id,
-                edit_seq: req.edit_seq,
-                result,
-            });
-        }
+        outcomes.extend(apply_disk_browser_batch(browser, reqs, data_dir));
     }
 
     outcomes
 }
 
-fn apply_bridge_one(
-    req: &crate::state::SyncRequest,
+/// Pipeline `push_tree` across all connected requests first so multiple open
+/// browser profiles apply their bookmarks concurrently, then collect their acks.
+fn apply_bridge_batch(
     data_dir: &Path,
+    reqs: &[crate::state::SyncRequest],
+) -> Vec<BatchApplyOutcome> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    let mut outcomes: Vec<BatchApplyOutcome> = Vec::with_capacity(reqs.len());
+    let mut in_flight: Vec<(&crate::state::SyncRequest, u64, bool)> =
+        Vec::with_capacity(reqs.len());
+
+    for req in reqs {
+        match maybe_backup_before_live_apply(
+            &req.account_id,
+            &req.bookmarks_path,
+            data_dir,
+            req.backup_policy,
+        ) {
+            Ok(backed_up) => {
+                let revision = next_revision();
+                match push_tree(&req.account_id, req.scope, revision, req.desired.as_ref()) {
+                    Ok(()) => in_flight.push((req, revision, backed_up)),
+                    Err(err) => outcomes.push(BatchApplyOutcome {
+                        account_id: req.account_id.clone(),
+                        edit_seq: req.edit_seq,
+                        result: Err(err),
+                    }),
+                }
+            }
+            Err(err) => outcomes.push(BatchApplyOutcome {
+                account_id: req.account_id.clone(),
+                edit_seq: req.edit_seq,
+                result: Err(err),
+            }),
+        }
+    }
+
+    for (req, revision, backed_up) in in_flight {
+        let result = finish_bridge_applied(req, revision).map(|mut res| {
+            res.backed_up = backed_up;
+            res
+        });
+        outcomes.push(BatchApplyOutcome {
+            account_id: req.account_id.clone(),
+            edit_seq: req.edit_seq,
+            result,
+        });
+    }
+    outcomes
+}
+
+fn finish_bridge_applied(
+    req: &crate::state::SyncRequest,
+    revision: u64,
 ) -> Result<LiveApplyResult, String> {
-    let lock = account_lock(&req.account_id);
-    let _account_guard = lock
-        .lock()
-        .map_err(|_| "同步账号锁异常，请重试。".to_string())?;
-    let backed_up = maybe_backup_before_live_apply(
-        &req.account_id,
-        &req.bookmarks_path,
-        data_dir,
-        req.backup_policy,
-    )?;
-    let revision = next_revision();
-    push_tree(&req.account_id, req.scope, revision, req.desired.as_ref())?;
     let snapshots = wait_applied(&req.account_id, revision, Duration::from_secs(30))?;
     let live_roots = snapshots.select(req.scope).ok_or_else(|| {
         "浏览器已返回同步结果，但没有对应的书签目录；请重新扫描账号。".to_string()
@@ -478,8 +409,129 @@ fn apply_bridge_one(
     Ok(LiveApplyResult {
         file: merged,
         baseline_sha256: req.baseline_sha256.clone(),
-        backed_up,
+        backed_up: false,
     })
+}
+
+fn apply_disk_browser_batch(
+    browser: Browser,
+    reqs: Vec<crate::state::SyncRequest>,
+    data_dir: &Path,
+) -> Vec<BatchApplyOutcome> {
+    let was_running = guard::browser_running().is_running(browser);
+    let exe_hint = if was_running {
+        let hint = guard::capture_browser_exe(browser);
+        if let Err(err) = guard::quit_browser(browser) {
+            return reqs
+                .into_iter()
+                .map(|req| BatchApplyOutcome {
+                    account_id: req.account_id,
+                    edit_seq: req.edit_seq,
+                    result: Err(err.clone()),
+                })
+                .collect();
+        }
+        hint
+    } else {
+        None
+    };
+
+    let targets: Vec<SaveTarget> = reqs
+        .iter()
+        .map(|req| SaveTarget {
+            account_id: req.account_id.clone(),
+            browser: req.browser,
+            bookmarks_path: req.bookmarks_path.clone(),
+            baseline_sha256: req.baseline_sha256.clone(),
+            base_file: req.base_file.clone(),
+            file: Arc::clone(&req.desired),
+        })
+        .collect();
+    let save_outcomes = service::save_targets(&targets, BrowserRunning::default(), data_dir);
+
+    let profile_targets = profile_dirs_for(browser);
+    if !profile_targets.is_empty() {
+        let donors = donor_dirs_preferring(browser);
+        let _ =
+            markbay_core::live_bridge::propagate_extension_to_profiles(&donors, &profile_targets);
+    }
+
+    if was_running {
+        let _ = guard::launch_browser(browser, exe_hint.as_deref());
+    }
+
+    let mut bridge_replayed = if was_running {
+        replay_newly_connected_profiles(&reqs, data_dir)
+    } else {
+        HashMap::new()
+    };
+
+    reqs.into_iter()
+        .zip(save_outcomes)
+        .map(|(req, save_out)| {
+            let result = if let Some(applied) = bridge_replayed.remove(&req.account_id) {
+                Ok(applied)
+            } else if save_out.ok {
+                Ok(LiveApplyResult {
+                    file: save_out
+                        .saved_file
+                        .unwrap_or_else(|| (*req.desired).clone()),
+                    baseline_sha256: save_out.new_baseline_sha256,
+                    backed_up: save_out.backup_path.is_some(),
+                })
+            } else {
+                Err(save_out
+                    .error
+                    .unwrap_or_else(|| "写入浏览器书签失败，请重试。".to_string()))
+            };
+            BatchApplyOutcome {
+                account_id: req.account_id,
+                edit_seq: req.edit_seq,
+                result,
+            }
+        })
+        .collect()
+}
+
+/// Wait briefly after browser relaunch for any open target profiles to connect
+/// over `MarkBay-Bridge` and replay the desired tree via `chrome.bookmarks` so
+/// Cloud Sync records deletions permanently. Exits early once connections settle
+/// instead of always blocking for the full timeout on closed profiles.
+fn replay_newly_connected_profiles(
+    reqs: &[crate::state::SyncRequest],
+    data_dir: &Path,
+) -> HashMap<String, LiveApplyResult> {
+    let mut replayed: HashMap<String, LiveApplyResult> = HashMap::new();
+    let hard_deadline = Instant::now() + Duration::from_secs(5);
+    let mut settle_deadline = hard_deadline;
+    let mut pending_ids: HashSet<String> = reqs.iter().map(|r| r.account_id.clone()).collect();
+
+    while !pending_ids.is_empty() {
+        let now = Instant::now();
+        if now >= hard_deadline || now >= settle_deadline {
+            break;
+        }
+        poll_idle();
+        let ready: Vec<&crate::state::SyncRequest> = reqs
+            .iter()
+            .filter(|r| pending_ids.contains(&r.account_id) && is_connected(&r.account_id))
+            .collect();
+        if !ready.is_empty() {
+            let owned: Vec<crate::state::SyncRequest> = ready.into_iter().cloned().collect();
+            for req in &owned {
+                pending_ids.remove(&req.account_id);
+            }
+            for outcome in apply_bridge_batch(data_dir, &owned) {
+                if let Ok(applied) = outcome.result {
+                    replayed.insert(outcome.account_id, applied);
+                }
+            }
+            settle_deadline = (Instant::now() + Duration::from_millis(1500)).min(hard_deadline);
+        } else {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    replayed
 }
 
 fn record_event(runtime: &mut Runtime, event: BridgeEvent) {

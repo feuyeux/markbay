@@ -72,6 +72,7 @@ impl AppState {
                 if new_baseline.is_some() {
                     self.accounts[i].loaded.baseline_sha256 = new_baseline;
                 }
+                self.hints_epoch = self.hints_epoch.wrapping_add(1);
                 if account_id == self.current {
                     self.ensure_view_valid();
                 }
@@ -126,6 +127,7 @@ impl AppState {
         let arc = Arc::new(merged);
         self.accounts[i].loaded.file = Some(Arc::clone(&arc));
         self.accounts[i].staged = Some(arc);
+        self.hints_epoch = self.hints_epoch.wrapping_add(1);
         if account_id == self.current {
             self.ensure_view_valid();
         }
