@@ -1,9 +1,9 @@
-//! UI state and in-memory staged operations for MarkBay's account-first workbench.
+//! UI state and live-synced operations for MarkBay's account-first workbench.
 //!
-//! Everything in this module edits per-account staged clones. A save writes
-//! connected accounts through the loopback live bridge; the remaining accounts
-//! are written by `markbay_core::service::save_targets`. Tree traversal / URL /
-//! copy helpers live in `markbay_core::ops` so the same rules apply here.
+//! Every edit updates the in-memory tree optimistically and immediately queues
+//! a live push through the loopback `MarkBay-Bridge` extension so changes take
+//! effect in Chrome / Edge right away. Tree traversal / URL / copy helpers live
+//! in `markbay_core::ops`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use markbay_core::accounts::AccountInfo;
 use markbay_core::fsutil::BackupInfo;
-use markbay_core::guard::{browser_running, quit_browser, BrowserRunning};
+use markbay_core::live_bridge::BookmarkScope;
 use markbay_core::model::{BookmarkNode, BookmarksFile, Browser};
 use markbay_core::ops;
 use markbay_core::service::{self, LoadedAccount, WorkspaceSnapshot};
 
 use crate::i18n::Lang;
+use crate::live::BackupPolicy;
 
 mod accounts;
 mod copy;
@@ -128,7 +129,8 @@ pub enum View {
 pub struct AccountState {
     pub loaded: LoadedAccount,
     pub staged: Option<Arc<BookmarksFile>>,
-    pub dirty: usize,
+    pub edit_seq: u64,
+    pub syncing: bool,
     pub view: View,
     pub expanded: HashSet<String>,
 }
@@ -143,7 +145,8 @@ impl AccountState {
         Self {
             loaded,
             staged,
-            dirty: 0,
+            edit_seq: 0,
+            syncing: false,
             view: View::All,
             expanded,
         }
@@ -181,7 +184,19 @@ impl AccountState {
 #[derive(Clone)]
 struct AcctSnap {
     file: Arc<BookmarksFile>,
-    dirty: usize,
+}
+
+#[derive(Clone)]
+pub struct SyncRequest {
+    pub account_id: String,
+    pub browser: Browser,
+    pub edit_seq: u64,
+    pub scope: BookmarkScope,
+    pub bookmarks_path: PathBuf,
+    pub baseline_sha256: Option<String>,
+    pub base_file: Option<Arc<BookmarksFile>>,
+    pub desired: Arc<BookmarksFile>,
+    pub backup_policy: BackupPolicy,
 }
 
 #[derive(Clone)]
@@ -202,7 +217,7 @@ pub enum ToastKind {
     Success,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastAction {
     Undo,
 }
@@ -256,33 +271,6 @@ pub struct EditBookmarkDialog {
 }
 
 #[derive(Clone)]
-pub struct SaveDialog {
-    pub error: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct SavedOutcomeView {
-    pub account_id: String,
-    pub label: String,
-    pub ok: bool,
-    pub rebased: bool,
-    pub via_bridge: bool,
-    pub error: Option<String>,
-    pub backup_path: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct SavedDialog {
-    pub total_items: usize,
-    pub outcomes: Vec<SavedOutcomeView>,
-    pub all_ok: bool,
-    /// At least one successfully saved account has browser sync enabled. A
-    /// local-file replacement there can later be merged with the browser's
-    /// remote tree, so the saved dialog points to the in-browser path.
-    pub sync_saved: bool,
-}
-
-#[derive(Clone)]
 pub struct BackupsDialog {
     pub error: Option<String>,
 }
@@ -300,30 +288,19 @@ pub struct ConfirmDialog {
     pub body: String,
     pub confirm_label: String,
     pub action: ConfirmAction,
-    pub quitting: bool,
 }
 
 #[derive(Clone)]
 pub enum ConfirmAction {
     ReplaceBookmarks(Box<CopyDialog>),
-    ReloadWorkspace,
-    QuitBrowser {
-        browser: Browser,
-        return_to_save: bool,
-    },
-    DiscardAccount(String),
 }
 
 #[derive(Clone)]
 pub enum Modal {
     Copy(CopyDialog),
-    BrowserTransfer(Result<PathBuf, String>),
     Move(MoveDialog),
     NewBookmark(NewBookmarkDialog),
     EditBookmark(EditBookmarkDialog),
-    Save(SaveDialog),
-    Saving,
-    Saved(SavedDialog),
     Backups(BackupsDialog),
     AccountSwitcher(AccountSwitcherDialog),
     Help,
@@ -331,18 +308,11 @@ pub enum Modal {
     Confirm(ConfirmDialog),
 }
 
-impl Modal {
-    pub fn is_save_like(&self) -> bool {
-        matches!(self, Modal::Save(_) | Modal::Copy(_) | Modal::Confirm(_))
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MenuKind {
     New,
     Row,
     Folder(String),
-    BrowserStatus,
     Language,
     TopMore,
 }
@@ -375,12 +345,13 @@ pub struct AppState {
     pub modal: Option<Modal>,
     pub menu: Option<MenuState>,
     pub drag: Option<DragState>,
-    pub running: BrowserRunning,
     pub data_dir: PathBuf,
-    /// Accounts whose live browser bridge is currently connected. Saving these
-    /// accounts goes through `chrome.bookmarks` and takes effect immediately.
+    /// Accounts whose live browser bridge is currently connected. Edits on
+    /// these accounts are pushed straight to `chrome.bookmarks`.
     pub live_connected: HashSet<String>,
     pub live_error: Option<String>,
+    pub pending_sync: Vec<SyncRequest>,
+    pub sync_tick: u64,
     pub warnings: Vec<String>,
     pub warnings_dismissed: bool,
     pub history: Vec<HistEntry>,
@@ -405,6 +376,7 @@ impl AppState {
         let accounts: Vec<AccountState> = snapshot
             .accounts
             .into_iter()
+            .filter(|a| a.file.is_some() && a.error.is_none() && !a.read_only)
             .map(AccountState::new)
             .collect();
         let current = accounts
@@ -438,10 +410,11 @@ impl AppState {
             modal: None,
             menu: None,
             drag: None,
-            running: snapshot.running,
             data_dir: snapshot.data_dir,
             live_connected: crate::live::connected_accounts(),
             live_error: crate::live::start_error(),
+            pending_sync: Vec::new(),
+            sync_tick: 0,
             warnings: snapshot.warnings,
             warnings_dismissed: false,
             history: Vec::new(),
@@ -557,19 +530,8 @@ impl AppState {
     }
 
     pub fn close_modal(&mut self) {
-        if matches!(self.modal, Some(Modal::Saving))
-            || matches!(&self.modal, Some(Modal::Confirm(d)) if d.quitting)
-        {
-            return;
-        }
         self.modal = None;
         self.after_render_js(js_focus_root());
-    }
-
-    pub fn set_confirm_quitting(&mut self) {
-        if let Some(Modal::Confirm(dialog)) = self.modal.as_mut() {
-            dialog.quitting = true;
-        }
     }
 
     pub fn close_menu(&mut self) {
@@ -588,44 +550,9 @@ impl AppState {
         self.after_render_js(js_focus_modal());
     }
 
-    pub fn copy_live_bridge_path(&mut self) {
-        let dir = self
-            .data_dir
-            .join(markbay_core::live_bridge::BRIDGE_DIR_NAME);
-        self.after_render_js(js_copy_clipboard(&dir.to_string_lossy()));
-        self.show_toast("已复制实时同步助手路径。", ToastKind::Info, None);
-    }
-
-    pub fn recheck_live_connection(&mut self) {
-        self.live_connected = crate::live::connected_accounts();
-        self.live_error = crate::live::start_error();
-        let msg = if self.live_connected.is_empty() {
-            "实时同步尚未连接：请在目标浏览器配置中加载 MarkBay-Bridge 扩展。"
-        } else {
-            "实时同步已连接。"
-        };
-        self.show_toast(msg, ToastKind::Info, None);
-    }
-
     // -- refresh / reload ------------------------------------------------------
 
     pub fn refresh_clicked(&mut self) {
-        let dirty = self.dirty_total();
-        if dirty > 0 {
-            self.menu = None;
-            self.modal = Some(Modal::Confirm(ConfirmDialog {
-                title: "重新扫描账号？".to_string(),
-                body: format!(
-                    "重新从 Chrome / Edge 读取账号和书签会丢弃 {dirty} 项未保存更改（涉及 {} 个账号）。如果只是想保存，请先取消并点击“保存”。",
-                    self.changed_accounts().len()
-                ),
-                confirm_label: "丢弃更改并刷新".to_string(),
-                action: ConfirmAction::ReloadWorkspace,
-                quitting: false,
-            }));
-            self.after_render_js(js_focus_modal());
-            return;
-        }
         self.reload_now();
     }
 
@@ -635,14 +562,6 @@ impl AppState {
         };
         match dialog.action {
             ConfirmAction::ReplaceBookmarks(copy) => self.apply_copy(*copy),
-            ConfirmAction::ReloadWorkspace => self.reload_now(),
-            ConfirmAction::QuitBrowser {
-                browser,
-                return_to_save,
-            } => {
-                self.quit_browser_now(browser, return_to_save);
-            }
-            ConfirmAction::DiscardAccount(id) => self.discard_account_now(&id),
         }
     }
 
@@ -690,22 +609,6 @@ impl AppState {
             x,
             y,
         });
-    }
-
-    pub fn toggle_browser_menu(&mut self, x: f64, y: f64) {
-        if matches!(
-            self.menu.as_ref().map(|m| &m.kind),
-            Some(MenuKind::BrowserStatus)
-        ) {
-            self.menu = None;
-        } else {
-            self.running = browser_running();
-            self.menu = Some(MenuState {
-                kind: MenuKind::BrowserStatus,
-                x,
-                y,
-            });
-        }
     }
 
     pub fn toggle_lang_menu(&mut self, x: f64, y: f64) {

@@ -1,6 +1,6 @@
 # MarkBay
 
-**MarkBay is a local-first, open-source bookmark manager for Google Chrome and Microsoft Edge** on macOS, Windows, and Linux, built with Rust and Dioxus. Clean up duplicate bookmarks, remove empty folders, and move or copy links between work and personal browser profiles. It needs no MarkBay account or separate sync service, and it works alongside the cloud sync your browser already provides. With the optional local bridge extension loaded once per browser profile, a save in MarkBay is applied immediately through the browser's own bookmarks API — no quitting the browser and no manual replacement.
+**MarkBay is a local-first, open-source bookmark manager for Google Chrome and Microsoft Edge** on macOS, Windows, and Linux, built with **Rust** and **Dioxus**. Clean up duplicate bookmarks, remove empty folders, and move or copy links between work and personal browser profiles. It needs no MarkBay account or separate sync service, and it works alongside the cloud sync your browser already provides. With the optional local bridge extension loaded once per browser profile, a save in MarkBay is applied immediately through the browser's own bookmarks API — no quitting the browser and no manual replacement.
 
 ## Features
 

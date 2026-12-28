@@ -20,44 +20,12 @@ fn brand() -> Element {
 pub(super) fn topbar(st: &AppState, mut state: Signal<AppState>) -> Element {
     let lang = st.lang;
     let t = tr(lang);
-    let dirty = st.dirty_total();
-    let changed = st.changed_accounts().len();
-    let live_count = st.live_connected.len();
-    let live_help = if live_count > 0 {
-        t.live_connected_summary
-    } else {
-        t.live_help_lead
-    };
-    let save_label = lang.save_btn_label(changed, dirty);
-    let save_title = lang.save_btn_title(changed, dirty);
-    let save_cls = if dirty > 0 {
-        "btn primary save-btn has-dirty"
-    } else {
-        "btn save-btn clean"
-    };
+    let syncing = st.is_syncing();
 
     let has_search = !st.search.is_empty();
     let scope_chip = st
         .current_account()
         .map(|a| (a.loaded.info.browser, a.display_name()));
-
-    // Compact Browser Guard Pill state
-    let running_count = usize::from(st.running.chrome) + usize::from(st.running.edge);
-    let browser_pill_cls = if running_count > 0 {
-        "guard-pill running"
-    } else {
-        "guard-pill ready"
-    };
-    let browser_pill_label = lang.guard_pill_label(st.running.chrome, st.running.edge);
-    let browser_menu_open = matches!(
-        st.menu.as_ref().map(|m| &m.kind),
-        Some(MenuKind::BrowserStatus)
-    );
-    let guard_cls = if browser_menu_open {
-        format!("{browser_pill_cls} open")
-    } else {
-        browser_pill_cls.to_string()
-    };
 
     let lang_menu_open = matches!(st.menu.as_ref().map(|m| &m.kind), Some(MenuKind::Language));
     let lang_cls = if lang_menu_open {
@@ -122,46 +90,11 @@ pub(super) fn topbar(st: &AppState, mut state: Signal<AppState>) -> Element {
             }
 
             div { class: "top-actions",
-                button {
-                    class: "{guard_cls}",
-                    r#type: "button",
-                    title: "{t.guard_tooltip}",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        let p = evt.client_coordinates();
-                        state.write().toggle_browser_menu(p.x - 160.0, 52.0);
-                    },
-                    span { class: "guard-dot" }
-                    span { class: "guard-text", "{browser_pill_label}" }
-                    {icon("chevron", "guard-chev")}
-                }
-
-                button {
-                    class: if live_count > 0 { "live-pill on" } else { "live-pill" },
-                    r#type: "button",
-                    title: "{live_help}",
-                    aria_label: "{t.live_help_title}",
-                    onclick: move |_| state.write().open_sync_modal(),
-                    {icon("cloud", "xs")}
-                    if live_count > 0 {
-                        span { "{t.live_sync} · {live_count}" }
-                    } else {
-                        span { "{t.live_sync}" }
+                if syncing {
+                    span { class: "live-pill on",
+                        {icon("cloud", "xs")}
+                        span { "{t.live_syncing}" }
                     }
-                }
-
-                button {
-                    class: "{save_cls}",
-                    r#type: "button",
-                    disabled: dirty == 0,
-                    title: "{save_title}",
-                    onclick: move |_| state.write().open_save_dialog(),
-                    if dirty > 0 {
-                        {icon("save", "sm")}
-                    } else {
-                        {icon("check", "sm")}
-                    }
-                    span { "{save_label}" }
                 }
 
                 button {
@@ -246,7 +179,6 @@ pub(super) fn empty_workspace(st: &AppState, mut state: Signal<AppState>) -> Ele
 fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState) -> Element {
     let id = account.id().to_string();
     let active = st.current == id;
-    let pending = account.dirty;
     let name = account.display_name();
     let initial = avatar_initial(&name);
     let color = account_color(&id);
@@ -259,21 +191,15 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
     let browser = account.loaded.info.browser;
     let bcls = browser.as_str();
     let links = account.link_count();
-    let read_only = account.loaded.read_only || account.staged.is_none();
-    let is_empty_acct = links == 0 && pending == 0;
+    let is_empty_acct = links == 0;
     let lang = st.lang;
-    let t = tr(lang);
     let title = format!(
         "{} · {} · {}",
         account.label(),
         account.subtitle(),
         lang.count_bookmarks(links)
     );
-    let aria = if pending > 0 {
-        format!("{} ({})", account.label(), lang.count_dirty(pending))
-    } else {
-        account.label()
-    };
+    let aria = account.label();
     let mut cls = String::from("rail-item");
     if active {
         cls.push_str(" active");
@@ -281,11 +207,6 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
     if is_empty_acct {
         cls.push_str(" is-empty");
     }
-    let pending_label = if pending > 99 {
-        "99+".to_string()
-    } else {
-        pending.to_string()
-    };
     let id_click = id.clone();
 
     rsx! {
@@ -300,14 +221,6 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
                 {avatar_face(avatar_src, &initial)}
                 span { class: "rail-browser-emblem {bcls}",
                     {browser_icon(browser, "xxs")}
-                }
-                if read_only {
-                    span { class: "rail-lock-badge", title: "{t.readonly}",
-                        {icon("lock", "xxs")}
-                    }
-                }
-                if pending > 0 {
-                    span { class: "rail-pending", title: "{lang.count_dirty(pending)}", "{pending_label}" }
                 }
             }
             span { class: "rail-name", "{name}" }
@@ -326,18 +239,6 @@ pub(super) fn account_rail(st: &AppState, mut state: Signal<AppState>) -> Elemen
         .iter()
         .filter(|a| a.loaded.info.browser == Browser::Edge)
         .count();
-    let chrome_dirty: usize = st
-        .accounts
-        .iter()
-        .filter(|a| a.loaded.info.browser == Browser::Chrome)
-        .map(|a| a.dirty)
-        .sum();
-    let edge_dirty: usize = st
-        .accounts
-        .iter()
-        .filter(|a| a.loaded.info.browser == Browser::Edge)
-        .map(|a| a.dirty)
-        .sum();
 
     let visible = st.rail_visible_accounts();
     let items: Vec<Element> = visible.iter().map(|a| rail_item(st, state, a)).collect();
@@ -364,21 +265,19 @@ pub(super) fn account_rail(st: &AppState, mut state: Signal<AppState>) -> Elemen
                     class: "{chr_cls}", r#type: "button", role: "tab",
                     aria_selected: if st.rail_filter == Browser::Chrome { "true" } else { "false" },
                     disabled: chrome_count == 0,
-                    title: if chrome_dirty > 0 { format!("Chrome · {chrome_count} ({chrome_dirty})") } else { format!("Chrome ({chrome_count})") },
+                    title: format!("Chrome ({chrome_count})"),
                     onclick: move |_| state.write().set_rail_filter(Browser::Chrome),
                     {browser_icon(Browser::Chrome, "xs")}
                     span { class: "rail-seg-label", "Chrome" }
-                    if chrome_dirty > 0 { span { class: "rail-mini-dot" } }
                 }
                 button {
                     class: "{edg_cls}", r#type: "button", role: "tab",
                     aria_selected: if st.rail_filter == Browser::Edge { "true" } else { "false" },
                     disabled: edge_count == 0,
-                    title: if edge_dirty > 0 { format!("Edge · {edge_count} ({edge_dirty})") } else { format!("Edge ({edge_count})") },
+                    title: format!("Edge ({edge_count})"),
                     onclick: move |_| state.write().set_rail_filter(Browser::Edge),
                     {browser_icon(Browser::Edge, "xs")}
                     span { class: "rail-seg-label", "Edge" }
-                    if edge_dirty > 0 { span { class: "rail-mini-dot" } }
                 }
             }
 
@@ -559,26 +458,17 @@ fn side_row_view(
     }
 }
 
-pub(super) fn sidebar(
-    st: &AppState,
-    mut state: Signal<AppState>,
-    index: Option<&TreeIndex>,
-) -> Element {
+pub(super) fn sidebar(st: &AppState, mut state: Signal<AppState>, data: &ListData) -> Element {
     let Some(account) = st.current_account() else {
         return rsx! {};
     };
     let file = account.staged.as_deref();
-    let all_count = file.map(|f| f.link_count()).unwrap_or(0);
-    let dup_count = file.map(|f| ops::duplicate_groups(f).len()).unwrap_or(0);
-    let empty_count = file.map(|f| ops::empty_folder_ids(f).len()).unwrap_or(0);
-    let folder_total = index
-        .map(|idx| {
-            idx.rows
-                .iter()
-                .filter(|r| r.is_folder && !r.is_root)
-                .count()
-        })
-        .unwrap_or(0);
+    let tree_data = data.tree.get();
+    let all_count = tree_data.all_count;
+    let dup_count = tree_data.duplicate_count;
+    let empty_count = tree_data.empty_folder_count;
+    let folder_total = tree_data.folder_total;
+    let index = tree_data.index.as_ref();
     let search_empty = st.search.trim().is_empty();
     let active_view = &account.view;
     let all_active = search_empty && matches!(active_view, View::All);
@@ -596,8 +486,7 @@ pub(super) fn sidebar(
         .as_ref()
         .map(|avatar| avatar.data_url.clone());
     let browser = account.loaded.info.browser;
-    let pending = account.dirty;
-    let editable = account.editable();
+    let editable = st.is_account_editable(account);
 
     let tree: Vec<SideRow> = index
         .map(|idx| side_rows(idx, &account.expanded))
@@ -622,7 +511,6 @@ pub(super) fn sidebar(
     };
     let bm_label = lang.count_bookmarks(all_count);
     let folder_label = lang.count_folders(folder_total);
-    let dirty_label = lang.count_dirty(pending);
 
     rsx! {
         aside { class: "sidebar", aria_label: "{t.bookmarks}",
@@ -654,24 +542,10 @@ pub(super) fn sidebar(
                     }
                     span { class: "acct-switch-ic", {icon("switch", "xs")} }
                 }
-                if pending > 0 {
-                    div { class: "acct-dirty-strip",
-                        span { class: "acct-dirty-dot" }
-                        span { class: "acct-dirty-text", "{dirty_label}" }
-                        button {
-                            class: "acct-discard-btn",
-                            r#type: "button",
-                            title: "{t.restore_short}",
-                            onclick: move |_| state.write().request_discard_account(&acct_id),
-                            "{t.restore_short}"
-                        }
-                    }
-                } else {
-                    div { class: "acct-stats-strip",
-                        span { "{bm_label}" }
-                        span { class: "stats-dot", "·" }
-                        span { "{folder_label}" }
-                    }
+                div { class: "acct-stats-strip",
+                    span { "{bm_label}" }
+                    span { class: "stats-dot", "·" }
+                    span { "{folder_label}" }
                 }
                 {transfer::cross_browser_button(st, state)}
             }

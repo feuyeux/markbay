@@ -12,15 +12,6 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
         .filter(|account| account.loaded.info.sync_enabled)
         .count();
     let summary = lang.sync_summary(enabled, total);
-    let live_count = st.live_connected.len();
-    let live_summary = if live_count > 0 {
-        t.live_connected_summary
-    } else {
-        t.live_disconnected_summary
-    };
-    let bridge_dir = st.data_dir.join(markbay_core::live_bridge::BRIDGE_DIR_NAME);
-    let bridge_text = bridge_dir.display().to_string();
-    let bridge_open = bridge_dir;
 
     let rows: Vec<Element> = st
         .accounts
@@ -105,93 +96,12 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
                 onclick: move |evt: MouseEvent| evt.stop_propagation(),
                 {modal_head(state, t.sync_title, t.sync_sub)}
                 div { class: "modal-body",
-                    div { class: if live_count > 0 { "live-card connected" } else { "live-card" },
-                        div { class: "live-card-head",
-                            {icon("cloud", "sm")}
-                            strong { "{t.live_help_title}" }
-                            if live_count > 0 {
-                                span { class: "live-count", "{live_count} / {total}" }
-                            }
-                        }
-                        p { class: "live-card-summary", "{live_summary}" }
-                        div { class: "live-actions",
-                            button {
-                                class: "btn sm soft",
-                                r#type: "button",
-                                onclick: move |_| state.write().recheck_live_connection(),
-                                {icon("refresh", "xs")}
-                                "{t.recheck}"
-                            }
-                        }
-                        if let Some(error) = st.live_error.as_deref() {
-                            div { class: "callout warn", "{error}" }
-                        }
-                        if live_count == 0 {
-                            ol { class: "sync-steps live-steps",
-                                for (index, step) in t.live_help_steps.iter().enumerate() {
-                                    li {
-                                        span { class: "sync-step-num", "{index + 1}" }
-                                        span { "{step}" }
-                                    }
-                                }
-                            }
-                            div { class: "transfer-path", code { "{bridge_text}" } }
-                            div { class: "live-actions",
-                                button {
-                                    class: "btn sm soft",
-                                    r#type: "button",
-                                    onclick: move |_| state.write().copy_live_bridge_path(),
-                                    "{t.copy_path}"
-                                }
-                                button {
-                                    class: "btn sm soft",
-                                    r#type: "button",
-                                    onclick: move |_| {
-                                        if let Err(err) = open::that(&bridge_open) {
-                                            state.write().show_toast(
-                                                format!("无法打开实时同步助手文件夹：{err}"),
-                                                ToastKind::Error,
-                                                None,
-                                            );
-                                        }
-                                    },
-                                    "{t.open_folder}"
-                                }
-                            }
-                        }
-                        div { class: "modal-note",
-                            {icon("info", "xs")}
-                            span { "{t.live_help_note}" }
-                        }
-                    }
-                    div { class: "callout sync-lead",
-                        {icon("shield", "sm")}
-                        div { class: "callout-main", "{t.sync_lead}" }
-                    }
                     {transfer::cross_browser_button(st, state)}
                     div { class: "sync-overview",
                         span { class: "sync-overview-label", "{summary}" }
                     }
                     div { class: "sync-list",
                         for row in rows { {row} }
-                    }
-                    ol { class: "sync-steps",
-                        li {
-                            span { class: "sync-step-num", "1" }
-                            span { "{t.sync_step_1}" }
-                        }
-                        li {
-                            span { class: "sync-step-num", "2" }
-                            span { "{t.sync_step_2}" }
-                        }
-                        li {
-                            span { class: "sync-step-num", "3" }
-                            span { "{t.sync_step_3}" }
-                        }
-                    }
-                    div { class: "modal-note",
-                        {icon("info", "sm")}
-                        span { "{t.sync_note}" }
                     }
                 }
                 div { class: "modal-foot",

@@ -3,6 +3,8 @@
     reason = "List and duplicate-group render helpers take view flags from the main workspace; grouping them into an options struct is deferred from lint adoption."
 )]
 
+use std::cell::RefCell;
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -65,7 +67,7 @@ fn main_head(
 ) -> Element {
     let lang = st.lang;
     let t = tr(lang);
-    let editable = account.editable();
+    let editable = st.is_account_editable(account);
     let has_rows = !model.rows.is_empty();
     let density_icon = match st.density {
         Density::Comfortable => "density-compact",
@@ -351,19 +353,26 @@ fn main_unavailable(mut state: Signal<AppState>, account: &AccountState) -> Elem
 pub(super) fn main_area(
     st: &AppState,
     mut state: Signal<AppState>,
-    index: Option<&TreeIndex>,
+    data: Memo<SharedListData>,
+    mut list_window: Signal<VirtualWindow>,
 ) -> Element {
     let Some(account) = st.current_account() else {
         return rsx! {};
     };
-    let (Some(file), Some(index)) = (account.staged.as_deref(), index) else {
+    let shared = data();
+    let cached = shared.get();
+    let tree = cached.tree.get();
+    let (Some(_file), Some(_index), Some(model)) = (
+        account.staged.as_deref(),
+        tree.index.as_ref(),
+        cached.model.as_ref(),
+    ) else {
         return main_unavailable(state, account);
     };
-    let model = ListModel::build(file, index, &account.view, &st.search);
-    let editable = account.editable();
-    let head = main_head(st, state, account, &model);
-    let toolbar = list_toolbar(st, state, &model, editable);
-    let list = list_view(st, state, account, &model);
+    let editable = st.is_account_editable(account);
+    let head = main_head(st, state, account, model);
+    let toolbar = list_toolbar(st, state, model, editable);
+    let list = list_view(st, state, account, model, data, list_window);
     let has_selection = !st.selection.is_empty();
     let action = if has_selection {
         floating_action_bar(st, state, account, model.kind)
@@ -394,12 +403,25 @@ pub(super) fn main_area(
     } else {
         "list-scroll"
     };
+    let len = model.rows.len();
+    let stride = virtual_row_stride(st.density);
+    let on_scroll = move |evt: ScrollEvent| {
+        let next = virtual_window_for_scroll(
+            evt.scroll_top(),
+            f64::from(evt.client_height()),
+            stride,
+            len,
+        );
+        if list_window.peek().ne(&next) {
+            list_window.set(next);
+        }
+    };
 
     rsx! {
         main { class: "main",
             {head}
             {toolbar}
-            div { class: "{scroll_cls}", id: "list-scroll",
+            div { class: "{scroll_cls}", id: "list-scroll", onscroll: on_scroll,
                 {warn_el}
                 {list}
             }
@@ -410,13 +432,14 @@ pub(super) fn main_area(
 }
 
 fn empty_state(
-    lang: Lang,
+    st: &AppState,
     mut state: Signal<AppState>,
     account: &AccountState,
     model: &ListModel,
 ) -> Element {
+    let lang = st.lang;
     let t = tr(lang);
-    let editable = account.editable();
+    let editable = st.is_account_editable(account);
     let (icon_name, title, text): (&'static str, String, String) = match model.kind {
         ListKind::Folder => (
             "folder",
@@ -477,8 +500,10 @@ fn list_view(
     state: Signal<AppState>,
     account: &AccountState,
     model: &ListModel,
+    data: Memo<SharedListData>,
+    list_window: Signal<VirtualWindow>,
 ) -> Element {
-    let editable = account.editable();
+    let editable = st.is_account_editable(account);
     let show_meta = matches!(
         model.kind,
         ListKind::All | ListKind::Duplicates | ListKind::Empty | ListKind::Search
@@ -492,7 +517,7 @@ fn list_view(
 
     let lang = st.lang;
     let t = tr(lang);
-    let empty = empty_state(lang, state, account, model);
+    let empty = empty_state(st, state, account, model);
     let readonly_el: Element = if account.loaded.read_only {
         rsx! {
             div { class: "readonly-banner",
@@ -515,11 +540,19 @@ fn list_view(
             }
         }
     } else {
+        let generation = data.peek().get().generation;
         rsx! {
-            div { class: "list",
-                for idx in 0..model.rows.len() {
-                    {row_view(st, state, &model.rows[idx], idx, show_meta, editable, can_reorder, query, false)}
-                }
+            VirtualRowList {
+                key: "{generation}",
+                state,
+                data,
+                show_meta,
+                editable,
+                can_reorder,
+                query: query.to_string(),
+                focus: st.focus,
+                row_height: virtual_row_height(st.density),
+                window: list_window,
             }
         }
     };
@@ -527,6 +560,169 @@ fn list_view(
     rsx! {
         {readonly_el}
         {body}
+    }
+}
+
+const VIRTUAL_OVERSCAN: usize = 8;
+const VIRTUAL_FALLBACK_ROWS: usize = 48;
+const VIRTUAL_ROW_GAP: f64 = 3.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct VirtualWindow {
+    first_visible: usize,
+    visible_rows: usize,
+}
+
+impl Default for VirtualWindow {
+    fn default() -> Self {
+        Self {
+            first_visible: 0,
+            visible_rows: VIRTUAL_FALLBACK_ROWS,
+        }
+    }
+}
+
+fn virtual_row_height(density: Density) -> f64 {
+    match density {
+        Density::Compact => 36.0,
+        Density::Comfortable => 50.0,
+    }
+}
+
+fn virtual_row_stride(density: Density) -> f64 {
+    virtual_row_height(density) + VIRTUAL_ROW_GAP
+}
+
+pub(super) fn reset_virtual_window(focus: Option<usize>) -> VirtualWindow {
+    match focus {
+        Some(index) => VirtualWindow {
+            first_visible: index.saturating_sub(VIRTUAL_FALLBACK_ROWS / 2),
+            visible_rows: VIRTUAL_FALLBACK_ROWS,
+        },
+        None => VirtualWindow::default(),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "viewport metrics are non-negative and bounded by the page and list length"
+)]
+fn virtual_window_for_scroll(
+    scroll_top: f64,
+    client_height: f64,
+    stride: f64,
+    len: usize,
+) -> VirtualWindow {
+    if len == 0 {
+        return VirtualWindow::default();
+    }
+    let first_visible = ((scroll_top.max(0.0) / stride).floor() as usize).min(len - 1);
+    let visible_rows = if client_height > 0.0 {
+        ((client_height / stride).ceil() as usize).saturating_add(1)
+    } else {
+        VIRTUAL_FALLBACK_ROWS
+    };
+    VirtualWindow {
+        first_visible,
+        visible_rows: visible_rows.max(VIRTUAL_FALLBACK_ROWS),
+    }
+}
+
+#[component]
+fn RowView(
+    state: Signal<AppState>,
+    row: RowInfo,
+    idx: usize,
+    show_meta: bool,
+    editable: bool,
+    can_reorder: bool,
+    query: String,
+    keep_tag: bool,
+) -> Element {
+    let st = state.read();
+    row_view(
+        &st,
+        state,
+        &row,
+        idx,
+        show_meta,
+        editable,
+        can_reorder,
+        &query,
+        keep_tag,
+    )
+}
+
+/// Windowed version of the flat list. Only rows near the viewport are mounted;
+/// top/bottom padding preserves the browser scrollbar and scroll position.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "row counts are far below the exact integer range of f64 for UI padding"
+)]
+#[component]
+fn VirtualRowList(
+    state: Signal<AppState>,
+    data: Memo<SharedListData>,
+    show_meta: bool,
+    editable: bool,
+    can_reorder: bool,
+    query: String,
+    focus: Option<usize>,
+    row_height: f64,
+    window: Signal<VirtualWindow>,
+) -> Element {
+    let last_focus = use_hook(|| RefCell::new(None::<usize>));
+    let shared = data();
+    let Some(model) = shared.get().model.as_ref() else {
+        return rsx! {};
+    };
+    let len = model.rows.len();
+    if len == 0 {
+        return rsx! {};
+    }
+    let stride = row_height + VIRTUAL_ROW_GAP;
+    let current = window();
+    let mut anchored_first = current.first_visible.min(len - 1);
+    let focus_changed = {
+        let mut last = last_focus.borrow_mut();
+        let changed = *last != focus;
+        *last = focus;
+        changed
+    };
+    if focus_changed {
+        if let Some(focused) = focus {
+            let focused = focused.min(len - 1);
+            let normal_start = anchored_first.saturating_sub(VIRTUAL_OVERSCAN);
+            let normal_end = (anchored_first + current.visible_rows + VIRTUAL_OVERSCAN).min(len);
+            if focused < normal_start || focused >= normal_end {
+                anchored_first = focused.saturating_sub(current.visible_rows / 2);
+            }
+        }
+    }
+    let start = anchored_first.saturating_sub(VIRTUAL_OVERSCAN).min(len);
+    let end = (anchored_first + current.visible_rows + VIRTUAL_OVERSCAN).min(len);
+    let top_pad = start as f64 * stride;
+    let bottom_pad = (len - end) as f64 * stride;
+
+    rsx! {
+        div {
+            class: "list virtual",
+            style: "padding-top: {top_pad}px; padding-bottom: {bottom_pad}px;",
+            for idx in start..end {
+                RowView {
+                    key: "{model.rows[idx].id}",
+                    state,
+                    row: model.rows[idx].clone(),
+                    idx,
+                    show_meta,
+                    editable,
+                    can_reorder,
+                    query: query.clone(),
+                    keep_tag: false,
+                }
+            }
+        }
     }
 }
 
@@ -923,7 +1119,7 @@ fn floating_action_bar(
     let lang = st.lang;
     let t = tr(lang);
     let selected = st.selection.len();
-    let editable = account.editable();
+    let editable = st.is_account_editable(account);
     let has_links = st.top_selected().iter().any(|r| !r.is_folder);
     let cleanup_mode = matches!(kind, ListKind::Duplicates | ListKind::Empty);
 
@@ -979,5 +1175,27 @@ fn floating_action_bar(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod virtual_list_tests {
+    use super::*;
+
+    #[test]
+    fn window_tracks_scroll_and_clamps_to_list_end() {
+        let window = virtual_window_for_scroll(531.0, 500.0, 53.0, 10_000);
+        assert_eq!(window.first_visible, 10);
+        assert_eq!(window.visible_rows, VIRTUAL_FALLBACK_ROWS);
+
+        let tail = virtual_window_for_scroll(1.0e9, 0.0, 53.0, 100);
+        assert_eq!(tail.first_visible, 99);
+        assert_eq!(tail.visible_rows, VIRTUAL_FALLBACK_ROWS);
+    }
+
+    #[test]
+    fn compact_density_uses_a_shorter_stride() {
+        assert!((virtual_row_stride(Density::Compact) - 39.0).abs() < f64::EPSILON);
+        assert!((virtual_row_stride(Density::Comfortable) - 53.0).abs() < f64::EPSILON);
     }
 }

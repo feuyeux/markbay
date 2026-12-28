@@ -344,13 +344,58 @@ fn save_one(
         );
     }
 
-    verify_saved(
+    let outcome = verify_saved(
         target,
         backup.backup_path,
         encoded.as_bytes(),
         saved_file,
         rebased,
-    )
+    );
+    if outcome.ok {
+        // Keep `<file>.bak` in step and delete the OS-encrypted twin
+        // (`EncryptedBookmarks2` / `EncryptedAccountBookmarks2` + `.bak`) so
+        // Chrome's `model_loader.cc` falls back to our updated plaintext file
+        // on startup and rebuilds the encrypted twin from it.
+        if let Some(name) = target.bookmarks_path.file_name().and_then(|n| n.to_str()) {
+            let bak = target.bookmarks_path.with_file_name(format!("{name}.bak"));
+            let _ = fs::copy(&target.bookmarks_path, bak);
+        }
+        for sibling in encrypted_bookmarks_siblings(&target.bookmarks_path) {
+            let _ = fs::remove_file(sibling);
+        }
+    }
+    outcome
+}
+
+/// Locate any accompanying Chromium encrypted bookmarks files (`Encrypted*2`
+/// and their `.bak` twins) next to `bookmarks_path`.
+pub fn encrypted_bookmarks_siblings(bookmarks_path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = bookmarks_path.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = bookmarks_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let candidates: &[&str] = match name {
+        "AccountBookmarks" => &[
+            "EncryptedAccountBookmarks2",
+            "EncryptedAccountBookmarks2.bak",
+            "EncryptedAccountBookmarks",
+            "EncryptedAccountBookmarks.bak",
+        ],
+        "Bookmarks" => &[
+            "EncryptedBookmarks2",
+            "EncryptedBookmarks2.bak",
+            "EncryptedBookmarks",
+            "EncryptedBookmarks.bak",
+        ],
+        _ => return Vec::new(),
+    };
+    candidates
+        .iter()
+        .map(|file| parent.join(file))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 #[expect(

@@ -80,7 +80,7 @@ fn row_menu_rows(st: &AppState) -> Vec<MenuRow> {
     let lang = st.lang;
     let t = tr(lang);
     let selected = st.top_selected();
-    let editable = st.current_account().map(|a| a.editable()).unwrap_or(false);
+    let editable = st.current_editable();
     let single = if selected.len() == 1 {
         selected.first()
     } else {
@@ -314,74 +314,12 @@ pub(super) fn menu_layer(st: &AppState, mut state: Signal<AppState>) -> Element 
                 }
             }
         }
-        MenuKind::BrowserStatus => {
-            let style = format!("right: 20px; top: {y}px;");
-            let chrome_run = st.running.chrome;
-            let edge_run = st.running.edge;
-            rsx! {
-                div { class: "menu-backdrop", onclick: move |_| state.write().close_menu() }
-                div { class: "browser-popover", role: "dialog", aria_label: "{t.browser_status}", style: "{style}",
-                    div { class: "bp-head",
-                        span { class: "bp-title", "{t.browser_status}" }
-                        button {
-                            class: "bp-recheck", r#type: "button",
-                            onclick: move |_| state.write().recheck_running(),
-                            {icon("refresh", "xs")} "{t.recheck}"
-                        }
-                    }
-                    div { class: "bp-list",
-                        div { class: if chrome_run { "bp-row running" } else { "bp-row ready" },
-                            div { class: "bp-info",
-                                span { class: "bp-icon-well", {browser_icon(Browser::Chrome, "sm")} }
-                                div {
-                                    div { class: "bp-name", "Google Chrome" }
-                                    div { class: "bp-state",
-                                        span { class: "bp-dot" }
-                                        if chrome_run { "{t.browser_running_hint}" } else { "{t.browser_stopped_hint}" }
-                                    }
-                                }
-                            }
-                            if chrome_run {
-                                button {
-                                    class: "btn sm bp-quit-btn", r#type: "button",
-                                    onclick: move |_| state.write().request_quit_browser(Browser::Chrome, false),
-                                    {icon("power", "xs")} "{t.quit}"
-                                }
-                            }
-                        }
-                        div { class: if edge_run { "bp-row running" } else { "bp-row ready" },
-                            div { class: "bp-info",
-                                span { class: "bp-icon-well", {browser_icon(Browser::Edge, "sm")} }
-                                div {
-                                    div { class: "bp-name", "Microsoft Edge" }
-                                    div { class: "bp-state",
-                                        span { class: "bp-dot" }
-                                        if edge_run { "{t.browser_running_hint}" } else { "{t.browser_stopped_hint}" }
-                                    }
-                                }
-                            }
-                            if edge_run {
-                                button {
-                                    class: "btn sm bp-quit-btn", r#type: "button",
-                                    onclick: move |_| state.write().request_quit_browser(Browser::Edge, false),
-                                    {icon("power", "xs")} "{t.quit}"
-                                }
-                            }
-                        }
-                    }
-                    div { class: "bp-foot",
-                        {icon("shield", "xs")}
-                        span { "{t.guard_footer}" }
-                    }
-                }
-            }
-        }
         MenuKind::Folder(folder_id) => {
             let fid = folder_id.clone();
             let style = format!(
                 "left: min({x}px, calc(100vw - 236px)); top: min({y}px, calc(100vh - 280px));"
             );
-            let editable = st.current_account().map(|a| a.editable()).unwrap_or(false);
+            let editable = st.current_editable();
             let is_root = st
                 .current_account()
                 .and_then(|a| a.staged.as_deref())

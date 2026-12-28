@@ -12,7 +12,6 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
-pub mod browser_transfer;
 pub mod codec;
 pub mod fsutil;
 pub mod guard;

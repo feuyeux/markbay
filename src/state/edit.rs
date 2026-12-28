@@ -27,13 +27,12 @@ impl AppState {
     // -- rename ----------------------------------------------------------------
 
     pub fn start_rename(&mut self, id: &str) {
+        if !self.ensure_editable_current() {
+            return;
+        }
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.accounts[i].editable() {
-            self.ensure_editable_current();
-            return;
-        }
         let Some(file) = self.accounts[i].staged.as_deref() else {
             return;
         };
@@ -80,7 +79,8 @@ impl AppState {
             self.after_render_js(js_focus_root());
             return;
         };
-        if !self.accounts[i].editable() {
+        if !self.is_account_editable(&self.accounts[i]) {
+            self.ensure_editable_current();
             self.after_render_js(js_focus_root());
             return;
         }
@@ -114,8 +114,8 @@ impl AppState {
         if !changed {
             return;
         }
-        self.accounts[i].dirty += 1;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.ensure_view_valid();
         self.after_render_js(format!("{} {}", js_focus_root(), js_scroll_focus()));
     }
@@ -160,8 +160,8 @@ impl AppState {
         if removed == 0 {
             return;
         }
-        self.accounts[i].dirty += removed;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.selection.clear();
         self.focus = None;
         self.last_click = None;
@@ -171,7 +171,7 @@ impl AppState {
         self.ensure_view_valid();
         self.after_render_js(format!("{} {}", js_scroll_top(), js_scroll_focus()));
         self.show_toast(
-            format!("已从草稿移除 {removed} 项。"),
+            format!("已删除 {removed} 项并实时同步到浏览器。"),
             ToastKind::Info,
             Some(ToastAction::Undo),
         );
@@ -243,8 +243,8 @@ impl AppState {
         if !inserted {
             return;
         }
-        self.accounts[i].dirty += 1;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.search.clear();
         self.accounts[i].view = View::Folder(folder_id.to_string());
         self.selection.clear();
@@ -314,7 +314,7 @@ impl AppState {
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.accounts[i].editable() {
+        if !self.is_account_editable(&self.accounts[i]) {
             self.modal = None;
             self.ensure_editable_current();
             return;
@@ -361,28 +361,27 @@ impl AppState {
         if !inserted {
             return;
         }
-        self.accounts[i].dirty += 1;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
         self.selection.clear();
         self.focus = None;
         self.last_click = None;
         self.modal = None;
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.after_render_js(format!("{} {}", js_scroll_bottom(), js_focus_root()));
         self.show_toast(
-            format!("已添加“{title}”到未保存更改。"),
+            format!("已添加“{title}”并实时同步到浏览器。"),
             ToastKind::Success,
             Some(ToastAction::Undo),
         );
     }
 
     pub fn open_edit_bookmark(&mut self, id: &str) {
+        if !self.ensure_editable_current() {
+            return;
+        }
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.accounts[i].editable() {
-            self.ensure_editable_current();
-            return;
-        }
         let Some(file) = self.accounts[i].staged.as_deref() else {
             return;
         };
@@ -431,7 +430,7 @@ impl AppState {
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.accounts[i].editable() {
+        if !self.is_account_editable(&self.accounts[i]) {
             self.modal = None;
             self.ensure_editable_current();
             return;
@@ -465,12 +464,12 @@ impl AppState {
             self.modal = None;
             return;
         }
-        self.accounts[i].dirty += 1;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
         self.modal = None;
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.after_render_js(format!("{} {}", js_focus_root(), js_scroll_focus()));
         self.show_toast(
-            "书签已更新到未保存更改。",
+            "书签已更新并实时同步到浏览器。",
             ToastKind::Success,
             Some(ToastAction::Undo),
         );

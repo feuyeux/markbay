@@ -1261,6 +1261,15 @@ body.is-col-resizing * {
   flex-direction: column;
   gap: 3px;
 }
+/* Windowed list rows need an exact height so the padding math matches the DOM. */
+.list.virtual .row {
+  height: 50px;
+  min-height: 50px;
+}
+.app[data-density="compact"] .list.virtual .row {
+  height: 36px;
+  min-height: 36px;
+}
 
 /* warning / readonly banners */
 .warn-banner,

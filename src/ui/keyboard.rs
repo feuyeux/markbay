@@ -94,11 +94,6 @@ pub(super) fn key_shortcut(mut state: Signal<AppState>, evt: KeyboardEvent) {
                 state.write().open_account_switcher();
                 return;
             }
-            "s" => {
-                evt.prevent_default();
-                state.write().open_save_dialog();
-                return;
-            }
             "z" => {
                 evt.prevent_default();
                 if shift {

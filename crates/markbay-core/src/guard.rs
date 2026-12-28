@@ -408,6 +408,115 @@ pub fn quit_browser(browser: Browser) -> Result<String, String> {
     }
 }
 
+/// Capture the executable path of a currently running main browser process so
+/// `launch_browser` can reopen the exact same installation after saving.
+pub fn capture_browser_exe(browser: Browser) -> Option<std::path::PathBuf> {
+    let system = refresh_system()?;
+    let ignored = ignored_webview_pids(&system);
+    for (pid, process) in system.processes() {
+        if ignored.contains(pid) {
+            continue;
+        }
+        let name = process.name().to_string_lossy();
+        let exe = process.exe();
+        let cmdline = process.cmd();
+        if is_browser_session_process(browser, &name, exe, cmdline) {
+            if let Some(path) = exe {
+                if path.is_file() {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Relaunch `browser` in the background so updated bookmarks are immediately visible.
+pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_name = match browser {
+            Browser::Chrome => "Google Chrome",
+            Browser::Edge => "Microsoft Edge",
+        };
+        if Command::new("open")
+            .args(["-a", app_name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let candidates: Vec<std::path::PathBuf> = exe_hint
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(windows_browser_candidates(browser))
+            .collect();
+        for path in candidates {
+            if path.is_file()
+                && Command::new(&path)
+                    .creation_flags(DETACHED_PROCESS)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        return Err(format!("无法自动重新打开 {}。", browser.label()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidates: Vec<std::path::PathBuf> =
+            exe_hint.map(Path::to_path_buf).into_iter().collect();
+        match browser {
+            Browser::Chrome => {
+                candidates.push(std::path::PathBuf::from("google-chrome"));
+                candidates.push(std::path::PathBuf::from("google-chrome-stable"));
+            }
+            Browser::Edge => {
+                candidates.push(std::path::PathBuf::from("microsoft-edge"));
+                candidates.push(std::path::PathBuf::from("microsoft-edge-stable"));
+            }
+        }
+        for path in candidates {
+            if Command::new(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(format!("无法自动重新打开 {}。", browser.label()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_browser_candidates(browser: Browser) -> Vec<std::path::PathBuf> {
+    let rel = match browser {
+        Browser::Chrome => r"Google\Chrome\Application\chrome.exe",
+        Browser::Edge => r"Microsoft\Edge\Application\msedge.exe",
+    };
+    ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| std::path::PathBuf::from(root).join(rel))
+        .collect()
+}
+
 /// True for Edge's embedded WebView host (`msedge.exe --embedded-browser-edgeview=1`),
 /// used by Windows Widgets / Edge surfaces. This is not the Edge browser and
 /// must not make the Edge guard report "running".

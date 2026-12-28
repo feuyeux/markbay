@@ -1,0 +1,5 @@
+# Temporary local fix: libxdo-dev is not installed, so -lxdo is resolved
+# through the symlink in ~/.local/lib (libxdo.so -> libxdo.so.3).
+# Remove this file once `sudo apt-get install -y libxdo-dev` is done.
+[env]
+LIBRARY_PATH = "/home/hanl5/.local/lib"

@@ -1,8 +1,3 @@
-#![expect(
-    clippy::fn_params_excessive_bools,
-    reason = "The quit and bulk-selection commands carry existing boolean UI state; migrating that command surface to enums is deferred from this lint rollout."
-)]
-
 use super::*;
 
 impl AppState {
@@ -20,23 +15,23 @@ impl AppState {
         self.accounts.iter().position(|a| a.id() == id)
     }
 
-    pub fn dirty_total(&self) -> usize {
-        self.accounts.iter().map(|a| a.dirty).sum()
+    pub fn is_account_editable(&self, account: &AccountState) -> bool {
+        account.editable()
     }
 
-    pub fn changed_accounts(&self) -> Vec<(usize, usize)> {
-        self.accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.dirty > 0)
-            .map(|(i, a)| (i, a.dirty))
-            .collect()
+    pub fn current_editable(&self) -> bool {
+        self.current_account()
+            .is_some_and(|a| self.is_account_editable(a))
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        self.accounts.iter().any(|a| a.syncing)
     }
 
     pub fn empty_account_count(&self) -> usize {
         self.accounts
             .iter()
-            .filter(|a| a.link_count() == 0 && a.dirty == 0 && a.id() != self.current)
+            .filter(|a| a.link_count() == 0 && a.id() != self.current)
             .count()
     }
 
@@ -44,12 +39,7 @@ impl AppState {
         self.accounts
             .iter()
             .filter(|a| a.loaded.info.browser == self.rail_filter)
-            .filter(|a| {
-                !self.hide_empty_accounts
-                    || a.link_count() > 0
-                    || a.dirty > 0
-                    || a.id() == self.current
-            })
+            .filter(|a| !self.hide_empty_accounts || a.link_count() > 0 || a.id() == self.current)
             .collect()
     }
 
@@ -102,12 +92,6 @@ impl AppState {
         self.current_visible().map(|(_, model)| model.rows)
     }
 
-    pub fn current_read_only(&self) -> bool {
-        self.current_account()
-            .map(|a| a.loaded.read_only)
-            .unwrap_or(false)
-    }
-
     pub fn current_folder_view(&self) -> Option<String> {
         if !self.search.trim().is_empty() {
             return None;
@@ -124,12 +108,7 @@ impl AppState {
             return false;
         };
         if !account.editable() {
-            let msg = if account.staged.is_none() {
-                "这个账号目前无法编辑，请先重新扫描账号或检查账号状态。"
-            } else {
-                "当前账号为只读，无法进行此操作。"
-            };
-            self.show_toast(msg, ToastKind::Error, None);
+            self.show_toast("当前账号暂无法编辑，请重新扫描。", ToastKind::Error, None);
             return false;
         }
         true
@@ -252,121 +231,6 @@ impl AppState {
             self.switch_account(&id);
             self.after_render_js(format!("{} {}", js_scroll_top(), js_focus_root()));
         }
-    }
-
-    /// Re-run the real process guard right now and tell the user what it saw.
-    pub fn recheck_running(&mut self) {
-        let running = browser_running();
-        self.running = running;
-        let msg = format!(
-            "Chrome {} · Edge {}",
-            if running.chrome {
-                "运行中"
-            } else {
-                "已退出，可保存"
-            },
-            if running.edge {
-                "运行中"
-            } else {
-                "已退出，可保存"
-            }
-        );
-        self.show_toast(msg, ToastKind::Info, None);
-    }
-
-    /// Quit browser via confirmation dialog (real process exit, not just hiding).
-    pub fn request_quit_browser(&mut self, browser: Browser, return_to_save: bool) {
-        let name = browser.label();
-        self.menu = None;
-        self.modal = Some(Modal::Confirm(ConfirmDialog {
-            title: format!("退出 {name}？"),
-            body: format!(
-                "会先向 {name} 窗口发送正常关闭请求（等同于点击窗口右上角 ×），让浏览器自行保存并退出；若 4 秒后仍有后台驻留进程未退出，将清理残留后台进程，确保收藏夹文件不再被覆盖。网页中未提交的表单内容可能会丢失。"
-            ),
-            confirm_label: format!("确认退出 {name}"),
-            action: ConfirmAction::QuitBrowser { browser, return_to_save },
-            quitting: false,
-        }));
-        self.after_render_js(js_focus_modal());
-    }
-
-    pub fn finish_quit_browser(
-        &mut self,
-        browser: Browser,
-        return_to_save: bool,
-        result: Result<String, String>,
-        running: BrowserRunning,
-    ) {
-        self.modal = None;
-        self.running = running;
-        match result {
-            Ok(msg) if !self.running.is_running(browser) => {
-                self.show_toast(msg, ToastKind::Success, None);
-            }
-            Ok(msg) | Err(msg) => self.show_toast(msg, ToastKind::Error, None),
-        }
-        if return_to_save && self.dirty_total() > 0 {
-            self.modal = Some(Modal::Save(SaveDialog { error: None }));
-            self.after_render_js(js_focus_modal());
-        } else {
-            self.after_render_js(js_focus_root());
-        }
-    }
-
-    pub fn quit_browser_now(&mut self, browser: Browser, return_to_save: bool) {
-        let result = quit_browser(browser);
-        let running = browser_running();
-        self.finish_quit_browser(browser, return_to_save, result, running);
-    }
-
-    pub fn request_discard_account(&mut self, account_id: &str) {
-        let Some(i) = self.account_idx(account_id) else {
-            return;
-        };
-        let dirty = self.accounts[i].dirty;
-        if dirty == 0 {
-            return;
-        }
-        let label = self.accounts[i].label();
-        self.menu = None;
-        self.modal = Some(Modal::Confirm(ConfirmDialog {
-            title: format!("放弃 {label} 的未保存更改？"),
-            body: format!("将把该账号的 {dirty} 项未保存更改还原为上次读取/保存时的状态。此操作仍可用 Ctrl+Z 撤销。"),
-            confirm_label: "放弃更改".to_string(),
-            action: ConfirmAction::DiscardAccount(account_id.to_string()),
-            quitting: false,
-        }));
-        self.after_render_js(js_focus_modal());
-    }
-
-    pub fn discard_account_now(&mut self, account_id: &str) {
-        let Some(i) = self.account_idx(account_id) else {
-            self.modal = None;
-            return;
-        };
-        let Some(orig) = self.accounts[i].loaded.file.clone() else {
-            self.modal = None;
-            return;
-        };
-        let Some(before) = self.snap_at(i) else {
-            self.modal = None;
-            return;
-        };
-        let label = self.accounts[i].label();
-        self.accounts[i].staged = Some(orig);
-        self.accounts[i].dirty = 0;
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.modal = None;
-        self.selection.clear();
-        self.focus = None;
-        self.last_click = None;
-        self.ensure_view_valid();
-        self.after_render_js(js_focus_root());
-        self.show_toast(
-            format!("已还原 {label} 的未保存更改。"),
-            ToastKind::Info,
-            Some(ToastAction::Undo),
-        );
     }
 
     // -- navigation ------------------------------------------------------------

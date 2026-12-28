@@ -11,14 +11,7 @@ pub(super) fn modal_confirm(
     let title = dialog.title.clone();
     let body = dialog.body.clone();
     let confirm_label = dialog.confirm_label.clone();
-    let action = dialog.action.clone();
-    let is_busy = dialog.quitting;
-    let replacing = matches!(action, ConfirmAction::ReplaceBookmarks(_));
-    let btn_label = if is_busy {
-        t.quitting_label.to_string()
-    } else {
-        confirm_label
-    };
+    let replacing = matches!(dialog.action, ConfirmAction::ReplaceBookmarks(_));
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| state.write().close_modal(),
             div {
@@ -33,33 +26,13 @@ pub(super) fn modal_confirm(
                 }
                 div { class: "modal-foot",
                     div { class: "grow" }
-                    button { class: "btn ghost", r#type: "button", autofocus: replacing, disabled: is_busy, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
+                    button { class: "btn ghost", r#type: "button", autofocus: replacing, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
                     button {
                         class: "btn primary danger-solid",
                         r#type: "button",
                         autofocus: !replacing,
-                        disabled: is_busy,
-                        onclick: move |_| {
-                            if let ConfirmAction::QuitBrowser { browser, return_to_save } = action.clone() {
-                                state.write().set_confirm_quitting();
-                                spawn(async move {
-                                    let outcome = spawn_blocking(move || (quit_browser(browser), browser_running())).await;
-                                    if let Ok((result, running)) = outcome {
-                                        state.write().finish_quit_browser(browser, return_to_save, result, running);
-                                    } else {
-                                        state.write().finish_quit_browser(
-                                            browser,
-                                            return_to_save,
-                                            Err("后台退出任务中断，请重试。".to_string()),
-                                            BrowserRunning { chrome: true, edge: true },
-                                        );
-                                    }
-                                });
-                            } else {
-                                state.write().confirm_action();
-                            }
-                        },
-                        "{btn_label}"
+                        onclick: move |_| state.write().confirm_action(),
+                        "{confirm_label}"
                     }
                 }
             }
@@ -102,7 +75,7 @@ pub(super) fn modal_help(lang: Lang, mut state: Signal<AppState>) -> Element {
         shortcut_row(&["Ctrl", "Shift", "C"], t.copy_to_others),
         shortcut_row(&["Ctrl", "Shift", "M"], t.move_modal_title),
         shortcut_row(&["Delete"], t.delete),
-        shortcut_row(&["Ctrl", "Z", "/", "S"], t.save_changes),
+        shortcut_row(&["Ctrl", "Z"], t.undo),
     ];
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| state.write().close_modal(),

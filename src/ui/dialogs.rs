@@ -30,19 +30,9 @@ pub(super) fn modal_layer(st: &AppState, state: Signal<AppState>) -> Element {
     let lang = st.lang;
     match modal {
         Modal::Copy(dialog) => modal_copy(st, state, dialog),
-        Modal::BrowserTransfer(result) => transfer::instructions(lang, state, result),
         Modal::Move(dialog) => modal_move(st, state, dialog),
         Modal::NewBookmark(dialog) => modal_new_bookmark(lang, state, dialog),
         Modal::EditBookmark(dialog) => modal_edit_bookmark(lang, state, dialog),
-        Modal::Save(dialog) => modal_save(st, state, dialog),
-        Modal::Saving => rsx! {
-            div { class: "modal-backdrop",
-                div { class: "modal",
-                    div { class: "modal-body", role: "status", "{tr(lang).backup_and_save}…" }
-                }
-            }
-        },
-        Modal::Saved(dialog) => modal_saved(lang, state, dialog),
         Modal::Backups(dialog) => modal_backups(st, state, dialog),
         Modal::AccountSwitcher(dialog) => modal_account_switcher(st, state, dialog),
         Modal::Help => modal_help(lang, state),
@@ -143,8 +133,7 @@ fn modal_account_switcher(
             let sub =
                 if acct.loaded.info.signed_in { acct.subtitle() } else { lang.account_subtitle_local(browser.label()) };
             let links = acct.link_count();
-            let dirty = acct.dirty;
-            let ro = !acct.editable();
+            let ro = !st.is_account_editable(acct);
             let mut cls = String::from("switcher-row");
             if is_foc {
                 cls.push_str(" focused");
@@ -175,7 +164,6 @@ fn modal_account_switcher(
                             }
                             if is_cur { span { class: "switcher-cur-tag", "{t.current_tag}" } }
                             if ro { span { class: "acct-ro-tag", {icon("lock", "xxs")} "{t.readonly}" } }
-                            if dirty > 0 { span { class: "switcher-dirty-tag", "{lang.count_dirty(dirty)}" } }
                         }
                         div { class: "switcher-sub",
                             {browser_icon(browser, "xxs")}
@@ -250,17 +238,10 @@ fn modal_account_switcher(
 
 // -- Copy to Many Modal ------------------------------------------------------
 
-fn copy_target_row(
-    lang: Lang,
-    mut state: Signal<AppState>,
-    view: &CopyTargetView,
-    mode: CopyMode,
-) -> Element {
-    let replacing = mode == CopyMode::Tree(ops::TreeCopy::Replace);
+fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetView) -> Element {
     let t = tr(lang);
     let aid_chk = view.account_id.clone();
-    let aid_sel = view.account_id.clone();
-    let is_noop = view.checked && view.valid_folder && view.added + view.removed == 0;
+    let is_noop = view.checked && view.added + view.removed == 0;
     let cls = if is_noop {
         "target-row checked noop"
     } else if view.checked {
@@ -269,13 +250,6 @@ fn copy_target_row(
         "target-row"
     };
     let brow = view.browser.label();
-    let label = view.label.clone();
-    let folder_id = view.folder_id.clone();
-    let options: Vec<(String, String, bool)> = view
-        .options
-        .iter()
-        .map(|o| (o.id.clone(), o.label.clone(), o.id == view.folder_id))
-        .collect();
     let checked = view.checked;
     let email = view.email.clone();
     let sub_line = if email.is_empty() {
@@ -284,9 +258,6 @@ fn copy_target_row(
         format!("{brow} · {email}")
     };
     let added = view.added;
-    let skipped = view.skipped;
-    let running = view.running;
-    let valid_folder = view.valid_folder;
     let color = view.avatar_color;
     let initial = view.avatar_initial.clone();
     let avatar_src = view.avatar_data_url.clone();
@@ -317,48 +288,13 @@ fn copy_target_row(
                         }
                     }
                 }
-                if mode == CopyMode::Folder {
-                    div { class: "target-folder",
-                        select {
-                            class: "target-select",
-                            value: "{folder_id}",
-                            disabled: !checked,
-                            aria_label: "{label}",
-                            onchange: move |evt: FormEvent| state.write().copy_set_folder(&aid_sel, evt.value()),
-                            for opt in options {
-                                option { value: "{opt.0}", selected: opt.2, "{opt.1}" }
-                            }
-                        }
-                    }
-                } else if replacing && view.dirty > 0 {
-                    span { class: "diff-pill skip", "{lang.count_dirty(view.dirty)}" }
-                }
             }
-            if checked || mode == CopyMode::Folder {
+            if checked {
                 div { class: "target-preview",
-                    if !checked {
-                        span { class: "muted", "{t.copy_unchecked_hint}" }
-                    } else if !valid_folder {
-                        span { class: "skipped", "{t.copy_invalid_folder}" }
+                    if is_noop {
+                        span { class: "diff-pill zero", "{t.copy_same}" }
                     } else {
-                        if replacing && is_noop {
-                            span { class: "diff-pill zero", "{t.copy_same}" }
-                        } else if replacing {
-                            span { class: "diff-pill skip", "{lang.count_items(view.removed)} → {lang.count_items(added)}" }
-                        } else if added > 0 {
-                            span { class: "diff-pill add", "{lang.diff_add(added)}" }
-                        } else {
-                            span { class: "diff-pill zero", "{t.copy_noop}" }
-                        }
-                        if skipped > 0 {
-                            span { class: "diff-pill skip", "{lang.diff_skip(skipped)}" }
-                        }
-                        if running {
-                            span { class: "diff-pill run",
-                                span { class: "guard-dot" }
-                                "{lang.browser_running_later(brow)}"
-                            }
-                        }
+                        span { class: "diff-pill skip", "{lang.count_items(view.removed)} → {lang.count_items(added)}" }
                     }
                 }
             }
@@ -376,44 +312,19 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
         .find(|a| a.id() == dialog.source_account)
         .map(|a| a.label())
         .unwrap_or_default();
-    let replacing = dialog.mode == CopyMode::Tree(ops::TreeCopy::Replace);
-    let whole = dialog.source_ids.is_empty() || replacing;
-    let title = if whole { t.copy_all } else { t.copy_to_others };
     let title = match (st.current_account(), dialog.browser_filter) {
         (Some(account), Some(to)) => format!(
-            "{} → {} · {title}",
+            "{} → {} · {}",
             account.loaded.info.browser.label(),
-            to.label()
+            to.label(),
+            t.copy_all
         ),
-        _ => title.to_owned(),
+        _ => t.copy_all.to_owned(),
     };
-    let desc = if whole {
-        let links = dialog.tree().link_count();
-        let folders = dialog.tree().node_count() - dialog.tree().roots_in_order().len() - links;
-        rsx! { "{lang.count_bookmarks(links)} · {lang.count_folders(folders)}" }
-    } else {
-        describe_ids(st, &dialog.source_account, &dialog.source_ids)
-    };
+    let links = dialog.tree().link_count();
+    let folders = dialog.tree().node_count() - dialog.tree().roots_in_order().len() - links;
+    let desc = rsx! { "{lang.count_bookmarks(links)} · {lang.count_folders(folders)}" };
     let note = dialog.note(lang);
-    let mode_buttons = [
-        (CopyMode::Tree(ops::TreeCopy::Append), t.copy_original),
-        (CopyMode::Folder, t.copy_folder),
-        (CopyMode::Tree(ops::TreeCopy::Replace), t.copy_replace),
-    ]
-    .into_iter()
-    .filter(|(mode, _)| !dialog.source_ids.is_empty() || *mode != CopyMode::Folder)
-    .map(|(mode, label)| {
-        let active = dialog.mode == mode;
-        rsx! {
-            button {
-                class: if active { "rail-seg-btn active" } else { "rail-seg-btn" },
-                aria_pressed: "{active}", r#type: "button",
-                onclick: move |_| state.write().copy_set_mode(mode),
-                "{label}"
-            }
-        }
-    })
-    .collect::<Vec<_>>();
     let total_targets = dialog.target_count(dialog.browser_filter);
     let show_filter = total_targets > 4;
     let filter_val = dialog.filter.clone();
@@ -431,32 +342,14 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
         .filter(|v| v.checked)
         .map(|v| v.added)
         .sum();
-    let total_skipped: usize = all_views
-        .iter()
-        .filter(|v| v.checked)
-        .map(|v| v.skipped)
-        .sum();
     let total_removed: usize = all_views.iter().map(|v| v.removed).sum();
     let affected = all_views.iter().filter(|v| v.added + v.removed > 0).count();
     let can_copy = affected > 0;
-    let all_selected_live = checked_count > 0
-        && all_views
-            .iter()
-            .filter(|v| v.checked)
-            .all(|v| st.live_connected.contains(&v.account_id));
-    let btn_label = if replacing {
-        if all_selected_live {
-            t.live_apply_btn.to_owned()
-        } else {
-            t.local_draft.to_owned()
-        }
-    } else {
-        lang.copy_btn_label(checked_count, total_added)
-    };
+    let btn_label = t.live_apply_btn;
 
     let rows: Vec<Element> = views
         .iter()
-        .map(|v| copy_target_row(lang, state, v, dialog.mode))
+        .map(|v| copy_target_row(lang, state, v))
         .collect();
 
     rsx! {
@@ -464,15 +357,14 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
             div {
                 class: "modal wide", role: "dialog", aria_modal: "true", aria_label: "{title}",
                 onclick: move |evt: MouseEvent| evt.stop_propagation(),
-                {modal_head(state, &title, if replacing && all_selected_live { t.live_connected_summary } else if replacing { t.browser_transfer_note } else { t.copy_modal_sub })}
+                {modal_head(state, &title, t.live_connected_summary)}
                 div { class: "modal-body",
                     div { class: "copy-source",
                         {icon("copy", "sm")}
                         span { strong { "{source_label}" } " · " {desc} }
                     }
-                    div { class: "copy-modes", for button in mode_buttons { {button} } }
-                    div { class: if replacing { "callout warn" } else { "modal-note" },
-                        {icon(if replacing { "warning" } else { "info" }, "xs")}
+                    div { class: "callout warn",
+                        {icon("warning", "xs")}
                         span { "{note}" }
                     }
                     {transfer::destination_tabs(lang, state, dialog)}
@@ -498,40 +390,30 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
                     div { class: "target-list",
                         if rows.is_empty() && total_targets > 0 {
                             div { class: "switcher-empty", "{t.no_match_accounts}" }
+                        } else if total_targets == 0 {
+                            div { class: "switcher-empty", "{t.no_match_accounts}" }
                         } else {
                             for row in rows { {row} }
                         }
                     }
-                    {transfer::unavailable_targets(st, state, dialog)}
                 }
                 div { class: "modal-foot",
                     div { class: "grow copy-foot-summary",
                         if checked_count == 0 {
                             span { class: "muted", "{t.copy_pick_target}" }
-                        } else if replacing && !can_copy {
+                        } else if !can_copy {
                             span { "{lang.selected_count(checked_count)}" }
-                        } else if replacing {
-                            span { "{lang.selected_count(checked_count)} · {lang.count_items(total_removed)} → {lang.count_items(total_added)}" }
                         } else {
-                            span { strong { "{checked_count}" } " · " {lang.diff_add(total_added)} }
-                            if total_skipped > 0 {
-                                span { class: "muted", " ({lang.diff_skip(total_skipped)})" }
-                            }
+                            span { "{lang.selected_count(checked_count)} · {lang.count_items(total_removed)} → {lang.count_items(total_added)}" }
                         }
                     }
                     button { class: "btn ghost", r#type: "button", onclick: move |_| state.write().close_modal(), "{t.cancel}" }
                     button {
-                        class: if replacing && !all_selected_live { "btn" } else { "btn primary" },
+                        class: "btn primary",
                         r#type: "button",
                         disabled: !can_copy,
                         onclick: move |_| state.write().confirm_copy(),
                         "{btn_label}"
-                    }
-                    if replacing && !all_selected_live {
-                        button { class: "btn primary", r#type: "button", disabled: checked_count == 0,
-                            onclick: move |_| state.write().prepare_browser_transfer(),
-                            "{t.browser_transfer}"
-                        }
                     }
                 }
             }

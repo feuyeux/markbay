@@ -763,6 +763,149 @@ pub fn is_extension_installed_in_profile(profile_dir: &Path) -> bool {
     false
 }
 
+/// Clone an already-loaded `MarkBay-Bridge` registration (plus its Chromium
+/// preference MACs and `developer_mode = true`) from any donor profile in
+/// `profile_dirs` into every other profile that does not yet have it enabled.
+///
+/// Must only be called while the owning browser is NOT running. Returns the
+/// number of profiles updated.
+pub fn propagate_extension_to_profiles(donor_dirs: &[PathBuf], target_dirs: &[PathBuf]) -> usize {
+    struct Donor {
+        file_name: &'static str,
+        ext_val: serde_json::Value,
+        ext_mac: Option<serde_json::Value>,
+        dev_mac: Option<serde_json::Value>,
+    }
+
+    let mut donor: Option<Donor> = None;
+    for dir in donor_dirs {
+        for file_name in ["Preferences", "Secure Preferences"] {
+            let path = dir.join(file_name);
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            let Some(ext_val) = doc
+                .pointer(&format!("/extensions/settings/{EXTENSION_ID}"))
+                .cloned()
+            else {
+                continue;
+            };
+            let ext_mac = doc
+                .pointer(&format!(
+                    "/protection/macs/extensions/settings/{EXTENSION_ID}"
+                ))
+                .cloned();
+            let dev_mac = doc
+                .pointer("/protection/macs/extensions/ui/developer_mode")
+                .cloned();
+            donor = Some(Donor {
+                file_name,
+                ext_val,
+                ext_mac,
+                dev_mac,
+            });
+            break;
+        }
+        if donor.is_some() {
+            break;
+        }
+    }
+
+    let Some(donor) = donor else {
+        return 0;
+    };
+
+    let mut updated = 0usize;
+    for dir in target_dirs {
+        let path = dir.join(donor.file_name);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let already_ok = doc
+            .pointer(&format!("/extensions/settings/{EXTENSION_ID}"))
+            .is_some_and(|v| {
+                v.get("disable_reasons")
+                    .and_then(|r| r.as_array())
+                    .is_some_and(Vec::is_empty)
+            })
+            && doc
+                .pointer("/extensions/ui/developer_mode")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        if already_ok {
+            continue;
+        }
+
+        let Some(root) = doc.as_object_mut() else {
+            continue;
+        };
+        let ext_obj = root.entry("extensions").or_insert_with(|| json!({}));
+        let Some(ext_map) = ext_obj.as_object_mut() else {
+            continue;
+        };
+        if let Some(settings) = ext_map
+            .entry("settings")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            settings.insert(EXTENSION_ID.to_string(), donor.ext_val.clone());
+        }
+        if let Some(ui) = ext_map
+            .entry("ui")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            ui.insert("developer_mode".to_string(), json!(true));
+        }
+
+        if donor.ext_mac.is_some() || donor.dev_mac.is_some() {
+            if let Some(macs_ext) = root
+                .entry("protection")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .and_then(|p| p.entry("macs").or_insert_with(|| json!({})).as_object_mut())
+                .and_then(|m| {
+                    m.entry("extensions")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                })
+            {
+                if let Some(mac) = &donor.ext_mac {
+                    if let Some(s) = macs_ext
+                        .entry("settings")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                    {
+                        s.insert(EXTENSION_ID.to_string(), mac.clone());
+                    }
+                }
+                if let Some(mac) = &donor.dev_mac {
+                    if let Some(ui) = macs_ext
+                        .entry("ui")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                    {
+                        ui.insert("developer_mode".to_string(), mac.clone());
+                    }
+                }
+            }
+        }
+
+        if let Ok(encoded) = serde_json::to_vec(&doc) {
+            if atomic_write(&path, &encoded).is_ok() {
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
 /// Write the unpacked live bridge extension and `bridge.json` to `<data_dir>/MarkBay-Bridge`.
 pub fn provision_extension_dir(data_dir: &Path, port: u16, token: &str) -> Result<PathBuf, String> {
     let dir = data_dir.join(BRIDGE_DIR_NAME);

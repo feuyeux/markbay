@@ -7,7 +7,6 @@ impl AppState {
         let account = self.accounts.get(i)?;
         Some(AcctSnap {
             file: account.staged.clone()?,
-            dirty: account.dirty,
         })
     }
 
@@ -19,17 +18,22 @@ impl AppState {
         self.future.clear();
     }
 
-    // The displaced draft is exactly the snapshot needed for the reverse operation.
-    fn swap_snapshots(&mut self, entry: &mut HistEntry) {
+    // The displaced tree is exactly the snapshot needed for the reverse operation.
+    fn swap_snapshots(&mut self, entry: &mut HistEntry) -> Vec<usize> {
+        let mut touched = Vec::new();
         for (id, snap) in &mut entry.snapshots {
             if let Some(i) = self.account_idx(id) {
+                if !self.is_account_editable(&self.accounts[i]) {
+                    continue;
+                }
                 let account = &mut self.accounts[i];
                 if let Some(file) = &mut account.staged {
                     std::mem::swap(file, &mut snap.file);
-                    std::mem::swap(&mut account.dirty, &mut snap.dirty);
+                    touched.push(i);
                 }
             }
         }
+        touched
     }
 
     fn after_time_travel(&mut self) {
@@ -59,7 +63,10 @@ impl AppState {
         let Some(mut entry) = self.history.pop() else {
             return;
         };
-        self.swap_snapshots(&mut entry);
+        let touched = self.swap_snapshots(&mut entry);
+        for i in touched {
+            self.queue_live_sync(i, BackupPolicy::Throttled);
+        }
         self.future.push(entry);
         self.after_time_travel();
     }
@@ -68,18 +75,11 @@ impl AppState {
         let Some(mut entry) = self.future.pop() else {
             return;
         };
-        self.swap_snapshots(&mut entry);
+        let touched = self.swap_snapshots(&mut entry);
+        for i in touched {
+            self.queue_live_sync(i, BackupPolicy::Throttled);
+        }
         self.history.push(entry);
         self.after_time_travel();
-    }
-
-    pub(super) fn prune_history_for_accounts(
-        entries: &mut Vec<HistEntry>,
-        saved_ids: &HashSet<String>,
-    ) {
-        entries.retain_mut(|entry| {
-            entry.snapshots.retain(|(id, _)| !saved_ids.contains(id));
-            !entry.snapshots.is_empty()
-        });
     }
 }

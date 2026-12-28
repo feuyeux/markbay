@@ -199,8 +199,8 @@ impl AppState {
         if moved == 0 {
             return false;
         }
-        self.accounts[i].dirty += moved;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         for id in target_path {
             self.accounts[i].expanded.insert(id);
         }
@@ -281,8 +281,8 @@ impl AppState {
         if !changed || moved_count == 0 {
             return false;
         }
-        self.accounts[i].dirty += moved_count;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.drag = None;
         self.menu = None;
         if let (Some(fid), Some(rows)) = (focus_id, self.visible_rows()) {
@@ -341,8 +341,8 @@ impl AppState {
                 }
             }
         }
-        self.accounts[i].dirty += 1;
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.focus = Some(next_idx);
         self.last_click = Some(next_idx);
         self.selection.clear();
@@ -373,7 +373,7 @@ impl AppState {
     }
 
     pub fn begin_drag(&mut self, row_id: &str) {
-        if self.current_read_only() {
+        if !self.current_editable() {
             return;
         }
         let ids = self.drag_ids_for(row_id);

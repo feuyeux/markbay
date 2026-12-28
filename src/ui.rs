@@ -2,15 +2,16 @@
 //!
 //! Three-zone architecture:
 //!   Account Rail -> Current-Account Sidebar -> Main Workspace (+ Floating Action Pill)
-//! All edits live in staged in-memory clones inside `state::AppState`; only
-//! `markbay_core::service::save_targets` ever writes browser files.
+//! Every edit updates `state::AppState` optimistically and immediately pushes
+//! the resulting tree to the connected browser through `MarkBay-Bridge`.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::spawn_blocking;
 
 use dioxus::prelude::*;
-use markbay_core::guard::{browser_running, quit_browser, BrowserRunning};
 use markbay_core::model::Browser;
 use markbay_core::ops;
 
@@ -33,7 +34,7 @@ use dialogs::{modal_head, modal_layer};
 use keyboard::{key_shortcut, search_keydown};
 use menus::{menu_layer, toast_view};
 use navigation::{account_rail, empty_workspace, sidebar, topbar};
-use save::{modal_backups, modal_save, modal_saved};
+use save::{modal_backups, run_live_sync_batch};
 use sync::modal_sync;
 use workspace::main_area;
 
@@ -43,6 +44,236 @@ const CSS: &str = include_str!("../assets/main.css");
 fn GlobalStyle() -> Element {
     rsx! {
         document::Style { {CSS} }
+    }
+}
+
+/// Cheap identity for the current account's tree. The index and sidebar
+/// counts are rebuilt only when the tree revision changes, not when search or
+/// selection changes.
+#[derive(Clone, PartialEq, Eq)]
+struct TreeKey {
+    account_id: String,
+    staged_ptr: usize,
+    edit_seq: u64,
+}
+
+fn tree_key(st: &AppState) -> TreeKey {
+    let account = st.current_account();
+    TreeKey {
+        account_id: st.current.clone(),
+        staged_ptr: account
+            .and_then(|account| account.staged.as_ref())
+            .map(|staged| Arc::as_ptr(staged) as usize)
+            .unwrap_or(0),
+        edit_seq: account.map(|account| account.edit_seq).unwrap_or(0),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ListModelKey {
+    tree: TreeKey,
+    search: String,
+    view: Option<View>,
+}
+
+fn list_model_key(st: &AppState) -> ListModelKey {
+    ListModelKey {
+        tree: tree_key(st),
+        search: st.search.clone(),
+        view: st.current_account().map(|account| account.view.clone()),
+    }
+}
+
+/// Tree-derived data for the current account. Sidebar counts live here so a
+/// selection tick no longer traverses the whole bookmark tree.
+pub(super) struct TreeData {
+    pub(super) index: Option<TreeIndex>,
+    pub(super) all_count: usize,
+    pub(super) duplicate_count: usize,
+    pub(super) empty_folder_count: usize,
+    pub(super) folder_total: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct SharedTreeData(Arc<TreeData>);
+
+impl SharedTreeData {
+    pub(super) fn get(&self) -> &TreeData {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedTreeData {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedTreeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTreeData").finish_non_exhaustive()
+    }
+}
+
+/// Search/view-level data over a cached tree index.
+pub(super) struct ListData {
+    pub(super) tree: SharedTreeData,
+    pub(super) model: Option<ListModel>,
+    pub(super) generation: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct SharedListData(Arc<ListData>);
+
+impl SharedListData {
+    pub(super) fn get(&self) -> &ListData {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedListData {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedListData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedListData")
+            .field("generation", &self.0.generation)
+            .finish()
+    }
+}
+
+fn build_tree_data(st: &AppState) -> TreeData {
+    let Some(file) = st
+        .current_account()
+        .and_then(|account| account.staged.as_deref())
+    else {
+        return TreeData {
+            index: None,
+            all_count: 0,
+            duplicate_count: 0,
+            empty_folder_count: 0,
+            folder_total: 0,
+        };
+    };
+    let index = TreeIndex::build(file);
+    let folder_total = index
+        .rows
+        .iter()
+        .filter(|row| row.is_folder && !row.is_root)
+        .count();
+    TreeData {
+        index: Some(index),
+        all_count: file.link_count(),
+        duplicate_count: ops::duplicate_groups(file).len(),
+        empty_folder_count: ops::empty_folder_ids(file).len(),
+        folder_total,
+    }
+}
+
+fn build_list_data(st: &AppState, tree: SharedTreeData, generation: u64) -> ListData {
+    let account = st.current_account();
+    let model = account.and_then(|account| {
+        let file = account.staged.as_deref()?;
+        let index = tree.get().index.as_ref()?;
+        Some(ListModel::build(file, index, &account.view, &st.search))
+    });
+    ListData {
+        tree,
+        model,
+        generation,
+    }
+}
+
+// Region-level components keep the root shell from subscribing to the entire
+// AppState. Heavy list data is shared through the memo above.
+#[component]
+fn EmptyWorkspacePane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    empty_workspace(&st, state)
+}
+
+#[component]
+fn TopbarPane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    topbar(&st, state)
+}
+
+#[component]
+fn AccountRailPane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    account_rail(&st, state)
+}
+
+#[component]
+fn SidebarPane(state: Signal<AppState>, data: Memo<SharedListData>) -> Element {
+    let st = state.read();
+    sidebar(&st, state, data().get())
+}
+
+#[component]
+fn MainAreaPane(state: Signal<AppState>, data: Memo<SharedListData>) -> Element {
+    let mut list_window = use_signal(workspace::VirtualWindow::default);
+    let mut last_generation = use_signal(|| 0u64);
+    use_effect(move || {
+        let generation = data().get().generation;
+        if *last_generation.peek() != generation {
+            last_generation.set(generation);
+            let focus = state.peek().focus;
+            list_window.set(workspace::reset_virtual_window(focus));
+        }
+    });
+    let st = state.read();
+    main_area(&st, state, data, list_window)
+}
+
+#[component]
+fn MenuPane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    menu_layer(&st, state)
+}
+
+#[component]
+fn ModalPane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    modal_layer(&st, state)
+}
+
+#[component]
+fn ToastPane(state: Signal<AppState>) -> Element {
+    let st = state.read();
+    toast_view(&st, state)
+}
+
+#[component]
+fn WorkspacePane(state: Signal<AppState>, data: Memo<SharedListData>, lang: Memo<Lang>) -> Element {
+    let lang = lang();
+    rsx! {
+        div { class: "workspace",
+            AccountRailPane { state }
+            div {
+                class: "col-resizer",
+                "data-resize": "rail",
+                role: "separator",
+                aria_orientation: "vertical",
+                aria_label: lang.resize_left_title(),
+                title: lang.resize_left_title(),
+                onclick: move |evt: MouseEvent| evt.stop_propagation(),
+            }
+            SidebarPane { state, data }
+            div {
+                class: "col-resizer",
+                "data-resize": "sidebar",
+                role: "separator",
+                aria_orientation: "vertical",
+                aria_label: lang.resize_mid_title(),
+                title: lang.resize_mid_title(),
+                onclick: move |evt: MouseEvent| evt.stop_propagation(),
+            }
+            MainAreaPane { state, data }
+        }
     }
 }
 
@@ -170,6 +401,7 @@ const COL_RESIZE_JS: &str = r#"
 pub fn App() -> Element {
     let mut state = use_signal(AppState::load);
     let mut last_fx = use_signal(|| 0u64);
+    let mut last_sync_tick = use_signal(|| 0u64);
 
     // One-time DOM setup: restore theme/density/column widths from localStorage,
     // focus root, and attach drag/resize shims.
@@ -215,21 +447,27 @@ pub fn App() -> Element {
         }
     });
 
-    // Background poll: real process guard + toast expiry.
+    // Push queued edits immediately to connected browser profiles.
+    use_effect(move || {
+        let tick = state.read().sync_tick;
+        if tick != 0 && tick != last_sync_tick() {
+            last_sync_tick.set(tick);
+            let (data_dir, requests) = {
+                let mut s = state.write();
+                (s.data_dir.clone(), s.take_pending_sync())
+            };
+            run_live_sync_batch(state, data_dir, requests);
+        }
+    });
+
+    // Background poll: live bridge connection status, remote browser edits & toast expiry.
     use_future(move || async move {
         loop {
             let fast = {
                 let s = state.read();
-                s.modal.as_ref().map(|m| m.is_save_like()).unwrap_or(false)
-                    || matches!(
-                        s.menu.as_ref().map(|m| &m.kind),
-                        Some(MenuKind::BrowserStatus)
-                    )
+                matches!(s.modal, Some(Modal::Sync | Modal::Copy(_)))
             };
-            tokio::time::sleep(Duration::from_millis(if fast { 450 } else { 1500 })).await;
-            let Ok(running) = spawn_blocking(browser_running).await else {
-                continue;
-            };
+            tokio::time::sleep(Duration::from_millis(if fast { 450 } else { 1000 })).await;
             let live_hints = {
                 let s = state.read();
                 crate::live::hints_from_state(&s)
@@ -238,45 +476,60 @@ pub fn App() -> Element {
             crate::live::poll_idle();
             let connected = crate::live::connected_accounts();
             let live_error = crate::live::start_error();
-            let (need_running, need_toast, need_live) = {
+            let remote_updates = crate::live::drain_remote_updates();
+            let (need_toast, need_live) = {
                 let s = state.read();
                 (
-                    s.running != running,
                     s.toast_expires
                         .map(|expires| Instant::now() >= expires)
                         .unwrap_or(false),
                     s.live_connected != connected || s.live_error != live_error,
                 )
             };
-            if need_running || need_toast || need_live {
+            if need_toast || need_live || !remote_updates.is_empty() {
                 let mut s = state.write();
-                if need_running {
-                    s.running = running;
-                }
                 if need_live {
                     s.live_connected = connected;
                     s.live_error = live_error;
+                }
+                for (account_id, scopes) in remote_updates {
+                    s.apply_remote_snapshot(&account_id, &scopes);
                 }
                 s.expire_toast_if_needed();
             }
         }
     });
 
-    let st = state.read();
-    let empty = st.accounts.is_empty();
-    let index = st
-        .current_account()
-        .and_then(|a| a.staged.as_deref())
-        .map(TreeIndex::build);
-    let theme = st.theme.as_str();
-    let density = st.density.as_str();
-    let lang = st.lang;
-    let doc_title = lang.doc_title();
-    let app_cls = if st.drag.is_some() {
-        "app is-dragging"
-    } else {
-        "app"
-    };
+    // Shell-level memos: each one filters the whole AppState down to a value the
+    // shell actually renders. The root no longer reads AppState directly, so a
+    // selection/search tick cannot re-execute the entire window.
+    let empty = use_memo(move || state.read().accounts.is_empty());
+    let theme = use_memo(move || state.read().theme.as_str());
+    let density = use_memo(move || state.read().density.as_str());
+    let lang = use_memo(move || state.read().lang);
+    let doc_title = use_memo(move || state.read().lang.doc_title());
+    let dragging = use_memo(move || state.read().drag.is_some());
+    let app_cls = if dragging() { "app is-dragging" } else { "app" };
+
+    // The key memo runs cheaply on state changes; the data memo only reads the
+    // key and uses `peek` for the payload, so it rebuilds only on real list
+    // changes (account/view/search/tree revision), never on selection ticks.
+    let tree_key = use_memo(move || tree_key(&state.read()));
+    let tree_data = use_memo(move || {
+        let _ = tree_key();
+        let st = state.peek();
+        SharedTreeData(Arc::new(build_tree_data(&st)))
+    });
+    let list_key = use_memo(move || list_model_key(&state.read()));
+    let next_generation = use_hook(|| Rc::new(Cell::new(0u64)));
+    let list_data = use_memo(move || {
+        let _ = list_key();
+        let tree = tree_data();
+        let generation = next_generation.get().wrapping_add(1);
+        next_generation.set(generation);
+        let st = state.peek();
+        SharedListData(Arc::new(build_list_data(&st, tree, generation)))
+    });
 
     rsx! {
         document::Title { "{doc_title}" }
@@ -284,7 +537,6 @@ pub fn App() -> Element {
         div {
             class: "{app_cls}",
             id: "app-root",
-            "inert": matches!(st.modal, Some(Modal::Saving)).then_some("true"),
             "data-theme": "{theme}",
             "data-density": "{density}",
             tabindex: "-1",
@@ -293,38 +545,16 @@ pub fn App() -> Element {
             },
             onkeydown: move |evt: KeyboardEvent| key_shortcut(state, evt),
             oncontextmenu: move |evt: MouseEvent| { evt.prevent_default(); },
-            if empty {
-                {empty_workspace(&st, state)}
+            if empty() {
+                EmptyWorkspacePane { state }
             } else {
-                {topbar(&st, state)}
-                div { class: "workspace",
-                    {account_rail(&st, state)}
-                    div {
-                        class: "col-resizer",
-                        "data-resize": "rail",
-                        role: "separator",
-                        aria_orientation: "vertical",
-                        aria_label: lang.resize_left_title(),
-                        title: lang.resize_left_title(),
-                        onclick: move |evt: MouseEvent| evt.stop_propagation(),
-                    }
-                    {sidebar(&st, state, index.as_ref())}
-                    div {
-                        class: "col-resizer",
-                        "data-resize": "sidebar",
-                        role: "separator",
-                        aria_orientation: "vertical",
-                        aria_label: lang.resize_mid_title(),
-                        title: lang.resize_mid_title(),
-                        onclick: move |evt: MouseEvent| evt.stop_propagation(),
-                    }
-                    {main_area(&st, state, index.as_ref())}
-                }
+                TopbarPane { state }
+                WorkspacePane { state, data: list_data, lang }
             }
-            {menu_layer(&st, state)}
-            {modal_layer(&st, state)}
-            if empty {
-                {toast_view(&st, state)}
+            MenuPane { state }
+            ModalPane { state }
+            if empty() {
+                ToastPane { state }
             }
         }
     }
