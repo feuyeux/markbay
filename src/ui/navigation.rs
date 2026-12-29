@@ -547,6 +547,15 @@ pub(super) fn sidebar(st: &AppState, mut state: Signal<AppState>, data: &ListDat
                     span { class: "stats-dot", "·" }
                     span { "{folder_label}" }
                 }
+                if account.needs_live_bridge() && !st.live_connected.contains(account.id()) {
+                    button {
+                        class: "sync-live-badge offline", r#type: "button",
+                        title: "{t.bridge_setup}",
+                        onclick: move |_| state.write().open_sync_modal(),
+                        {icon("warning", "xxs")}
+                        "{t.live_disconnected}"
+                    }
+                }
                 {transfer::cross_browser_button(st, state)}
             }
 

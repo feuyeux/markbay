@@ -130,7 +130,8 @@ pub struct AccountState {
     pub loaded: LoadedAccount,
     pub staged: Option<Arc<BookmarksFile>>,
     pub edit_seq: u64,
-    pub syncing: bool,
+    // The dispatched revision and tree stay fixed while newer edits coalesce.
+    in_flight: Option<(u64, Arc<BookmarksFile>)>,
     pub view: View,
     pub expanded: HashSet<String>,
 }
@@ -146,7 +147,7 @@ impl AccountState {
             loaded,
             staged,
             edit_seq: 0,
-            syncing: false,
+            in_flight: None,
             view: View::All,
             expanded,
         }
@@ -162,6 +163,10 @@ impl AccountState {
 
     pub fn editable(&self) -> bool {
         !self.loaded.read_only && self.staged.is_some()
+    }
+
+    pub fn needs_live_bridge(&self) -> bool {
+        self.loaded.info.account_bookmarks || self.loaded.info.sync_enabled
     }
 
     pub fn link_count(&self) -> usize {
@@ -192,6 +197,7 @@ pub struct SyncRequest {
     pub browser: Browser,
     pub edit_seq: u64,
     pub scope: BookmarkScope,
+    pub requires_live: bool,
     pub bookmarks_path: PathBuf,
     pub baseline_sha256: Option<String>,
     pub base_file: Option<Arc<BookmarksFile>>,
@@ -293,6 +299,7 @@ pub struct ConfirmDialog {
 #[derive(Clone)]
 pub enum ConfirmAction {
     ReplaceBookmarks(Box<CopyDialog>),
+    RestoreBackup(Box<BackupInfo>),
 }
 
 #[derive(Clone)]
@@ -566,10 +573,19 @@ impl AppState {
         };
         match dialog.action {
             ConfirmAction::ReplaceBookmarks(copy) => self.apply_copy(*copy),
+            ConfirmAction::RestoreBackup(backup) => self.restore_backup(&backup),
         }
     }
 
     pub fn reload_now(&mut self) {
+        if self.is_syncing() {
+            self.show_toast(
+                crate::i18n::tr(self.lang).live_syncing,
+                ToastKind::Info,
+                None,
+            );
+            return;
+        }
         let snapshot = service::load_workspace();
         let previous_current = self.current.clone();
         let previous_filter = self.rail_filter;
@@ -578,6 +594,10 @@ impl AppState {
         let previous_lang = self.lang;
         let previous_hide_empty = self.hide_empty_accounts;
         let mut next = Self::from_snapshot(snapshot);
+        // The UI keeps the last observed ticks across workspace reloads.
+        next.sync_tick = self.sync_tick;
+        next.hints_epoch = self.hints_epoch.wrapping_add(1);
+        next.fx_tick = self.fx_tick;
         next.theme = previous_theme;
         next.density = previous_density;
         next.lang = previous_lang;

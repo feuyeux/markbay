@@ -2919,4 +2919,8 @@ kbd.k {
   white-space: nowrap;
 }
 .save-row.live { background: var(--green-soft); border-color: var(--green-border); }
+.sync-live-badge.offline { color: var(--amber); background: var(--amber-soft); border: 1px solid var(--amber-border); }
+button.sync-live-badge.offline { cursor: pointer; margin: 0 0 8px; }
+.bridge-setup { margin: 8px 0; }
+.bridge-setup code { display: block; margin-top: 5px; user-select: text; overflow-wrap: anywhere; }
 .save-row.live .save-row-state.ok { border-color: var(--green-border); }

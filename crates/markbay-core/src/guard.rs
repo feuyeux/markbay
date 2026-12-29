@@ -473,7 +473,7 @@ pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), S
                 return Ok(());
             }
         }
-        return Err(format!("无法自动重新打开 {}。", browser.label()));
+        Err(format!("无法自动重新打开 {}。", browser.label()))
     }
 
     #[cfg(not(target_os = "windows"))]

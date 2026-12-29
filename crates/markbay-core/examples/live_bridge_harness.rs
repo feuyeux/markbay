@@ -59,6 +59,31 @@ fn main() {
                         "https://live.example/",
                     )],
                 )];
+                // Exercise a multi-folder transfer large enough to span many
+                // asynchronous browser API calls, then verify the entire tree.
+                for folder in 0..7 {
+                    let links = (0..19)
+                        .map(|index| {
+                            let id = folder * 19 + index;
+                            BookmarkNode::link(
+                                (10000 + id).to_string(),
+                                new_guid(),
+                                format!("Test link {id}"),
+                                format!("https://example.test/{id}"),
+                            )
+                        })
+                        .collect();
+                    desired
+                        .roots
+                        .bookmark_bar
+                        .children
+                        .push(BookmarkNode::folder(
+                            (9100 + folder).to_string(),
+                            new_guid(),
+                            format!("Test folder {folder}"),
+                            links,
+                        ));
+                }
                 desired.roots.other.children.clear();
                 desired.roots.synced.children.clear();
                 desired.refresh_checksums();

@@ -11,7 +11,6 @@ pub(super) fn modal_confirm(
     let title = dialog.title.clone();
     let body = dialog.body.clone();
     let confirm_label = dialog.confirm_label.clone();
-    let replacing = matches!(dialog.action, ConfirmAction::ReplaceBookmarks(_));
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| state.write().close_modal(),
             div {
@@ -26,11 +25,10 @@ pub(super) fn modal_confirm(
                 }
                 div { class: "modal-foot",
                     div { class: "grow" }
-                    button { class: "btn ghost", r#type: "button", autofocus: replacing, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
+                    button { class: "btn ghost", r#type: "button", autofocus: true, onclick: move |_| state.write().close_modal(), "{t.cancel}" }
                     button {
                         class: "btn primary danger-solid",
                         r#type: "button",
-                        autofocus: !replacing,
                         onclick: move |_| state.write().confirm_action(),
                         "{confirm_label}"
                     }

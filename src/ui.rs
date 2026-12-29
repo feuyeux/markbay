@@ -484,7 +484,7 @@ pub fn App() -> Element {
             crate::live::poll_idle();
             let connected = crate::live::connected_accounts();
             let live_error = crate::live::start_error();
-            let remote_updates = crate::live::drain_remote_updates();
+            let remote_updates = crate::live::drain_remote_updates(&state.peek());
             let (need_toast, need_live) = {
                 let s = state.peek();
                 (

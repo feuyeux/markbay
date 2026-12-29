@@ -225,7 +225,7 @@ fn edits_immediately_queue_live_sync_and_keep_views() {
     state.set_rename_value("Rust 主页".into());
     state.commit_rename();
     assert_eq!(state.accounts[0].edit_seq, 1);
-    assert!(state.accounts[0].syncing);
+    assert!(state.is_syncing());
     let queued = state.take_pending_sync();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].account_id, "chrome:Default");
@@ -269,19 +269,21 @@ fn finish_live_sync_commits_or_rolls_back_and_ignores_stale_results() {
     let req1 = state.take_pending_sync().pop().unwrap();
     assert_eq!(req1.edit_seq, 1);
 
-    // A second edit supersedes req1; req1's completion must be ignored.
+    // A second edit waits for req1 without losing the optimistic changes.
     state.start_rename("2");
     state.set_rename_value("Rust Lang".into());
     state.commit_rename();
-    let req2 = state.take_pending_sync().pop().unwrap();
-    assert_eq!(req2.edit_seq, 2);
+    assert!(state.take_pending_sync().is_empty());
 
     state.finish_live_sync(
         "chrome:Default",
         req1.edit_seq,
-        Err("stale error".to_string()),
+        Ok(((*req1.desired).clone(), None)),
     );
-    assert!(state.accounts[0].syncing);
+    assert!(state.is_syncing());
+    let req2 = state.take_pending_sync().pop().unwrap();
+    assert_eq!(req2.edit_seq, 2);
+    state.finish_live_sync("chrome:Default", req1.edit_seq, Ok((sample_file(), None)));
     assert_eq!(state.accounts[0].link_count(), 3);
 
     // If the latest sync fails, staged rolls back to the last browser-confirmed tree.
@@ -290,9 +292,62 @@ fn finish_live_sync_commits_or_rolls_back_and_ignores_stale_results() {
         req2.edit_seq,
         Err("disconnected".to_string()),
     );
-    assert!(!state.accounts[0].syncing);
-    assert_eq!(state.accounts[0].link_count(), 4);
+    assert!(!state.is_syncing());
+    assert_eq!(state.accounts[0].link_count(), 3);
     assert_eq!(state.accounts[0].staged, state.accounts[0].loaded.file);
+}
+
+#[test]
+fn refused_write_cancels_dependent_edits_only_for_that_profile() {
+    let mut state = state_with_accounts();
+    state.selection.insert("6".into());
+    state.delete_selected();
+    let first = state.take_pending_sync().pop().unwrap();
+    state.queue_live_sync(0, BackupPolicy::Always);
+    state.queue_live_sync(1, BackupPolicy::Throttled);
+    state.finish_live_sync(&first.account_id, first.edit_seq, Err("conflict".into()));
+    assert_eq!(state.accounts[0].link_count(), 4);
+    assert!(!state.account_syncing(&first.account_id));
+    let ready = state.take_pending_sync();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].account_id, "chrome:Profile 1");
+}
+
+#[test]
+fn queued_edits_keep_the_newest_tree_and_the_last_verified_baseline() {
+    let mut state = state_with_accounts();
+    state.selection.insert("6".into());
+    state.delete_selected();
+    let first = state.take_pending_sync().pop().unwrap();
+    state.queue_live_sync(0, BackupPolicy::Always);
+    state.start_rename("2");
+    state.set_rename_value("Rust Lang".into());
+    state.commit_rename();
+    state.queue_live_sync(1, BackupPolicy::Throttled);
+    let independent = state.take_pending_sync();
+    assert_eq!(independent.len(), 1);
+    assert_eq!(independent[0].account_id, "chrome:Profile 1");
+    let tick = state.sync_tick;
+    let mut verified = (*first.desired).clone();
+    verified.sync_metadata = Some("updated".into());
+    state.finish_live_sync(
+        &first.account_id,
+        first.edit_seq,
+        Ok((verified.clone(), Some("new hash".into()))),
+    );
+    assert_ne!(state.sync_tick, tick);
+    let next = state.take_pending_sync().pop().unwrap();
+    assert_eq!(next.edit_seq, 3);
+    assert_eq!(next.backup_policy, BackupPolicy::Always);
+    assert_eq!(next.baseline_sha256.as_deref(), Some("new hash"));
+    assert_eq!(next.base_file.as_deref(), Some(&verified));
+    assert_eq!(next.desired.sync_metadata, verified.sync_metadata);
+    assert_eq!(
+        ops::find_node(&next.desired, "2").unwrap().name,
+        "Rust Lang"
+    );
+    state.finish_live_sync(&next.account_id, next.edit_seq, Err("failed".into()));
+    assert_eq!(state.accounts[0].staged.as_deref(), Some(&verified));
 }
 
 #[test]
@@ -315,12 +370,15 @@ fn remote_snapshot_updates_idle_account_and_skips_syncing_account() {
     };
 
     // While syncing, remote snapshots are skipped so they don't fight local edits.
-    state.accounts[0].syncing = true;
+    state.queue_live_sync(0, BackupPolicy::Throttled);
+    state.apply_remote_snapshot("chrome:Default", &scopes);
+    assert_eq!(state.accounts[0].link_count(), 4);
+    let req = state.take_pending_sync().pop().unwrap();
     state.apply_remote_snapshot("chrome:Default", &scopes);
     assert_eq!(state.accounts[0].link_count(), 4);
 
     // Once idle, remote browser edits appear immediately in MarkBay.
-    state.accounts[0].syncing = false;
+    state.finish_live_sync(&req.account_id, req.edit_seq, Ok((sample_file(), None)));
     state.apply_remote_snapshot("chrome:Default", &scopes);
     assert_eq!(state.accounts[0].link_count(), 1);
     assert_eq!(
@@ -364,6 +422,7 @@ fn copy_always_replaces_targets_and_is_one_undo_step() {
     assert_eq!(queued.len(), 2);
     assert_eq!(queued[0].account_id, "chrome:Profile 1");
     assert_eq!(queued[1].account_id, "edge:Default");
+    acknowledge(&mut state, queued);
     for account in &state.accounts[1..] {
         assert!(ops::semantic_equal(
             account.staged.as_deref().unwrap(),
@@ -374,6 +433,7 @@ fn copy_always_replaces_targets_and_is_one_undo_step() {
     state.undo();
     let undo_queued = state.take_pending_sync();
     assert_eq!(undo_queued.len(), 2);
+    acknowledge(&mut state, undo_queued);
     assert_eq!(state.accounts[1].link_count(), 3);
     state.redo();
     let redo_queued = state.take_pending_sync();
@@ -381,12 +441,24 @@ fn copy_always_replaces_targets_and_is_one_undo_step() {
     assert_eq!(state.accounts[1].link_count(), 4);
 }
 
+fn acknowledge(state: &mut AppState, requests: Vec<SyncRequest>) {
+    for req in requests {
+        state.finish_live_sync(
+            &req.account_id,
+            req.edit_seq,
+            Ok((Arc::unwrap_or_clone(req.desired), None)),
+        );
+    }
+}
+
 #[test]
 fn delete_move_and_undo_restore_trees() {
     let mut state = state_with_accounts();
     state.selection.insert("6".to_string());
     state.delete_selected();
-    assert_eq!(state.take_pending_sync().len(), 1);
+    let queued = state.take_pending_sync();
+    assert_eq!(queued.len(), 1);
+    acknowledge(&mut state, queued);
     assert_eq!(
         state
             .current_account()
@@ -398,7 +470,9 @@ fn delete_move_and_undo_restore_trees() {
         3
     );
     state.undo();
-    assert_eq!(state.take_pending_sync().len(), 1);
+    let queued = state.take_pending_sync();
+    assert_eq!(queued.len(), 1);
+    acknowledge(&mut state, queued);
     assert_eq!(
         state
             .current_account()
@@ -478,6 +552,45 @@ fn smart_duplicate_select_and_highlight_work() {
         site_badge("https://developer.mozilla.org/zh-CN/").label,
         "MD"
     );
+}
+
+#[test]
+fn cloud_copy_waits_for_the_selected_profile_and_rechecks_at_confirmation() {
+    let mut state = state_with_accounts();
+    let id = "chrome:Profile 1";
+    state.accounts[1].loaded.info.account_bookmarks = true;
+    state.accounts[1]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.live_connected.remove(id);
+    state.open_account_copy();
+    state.copy_toggle_target(id);
+    state.copy_set_filter("Edge".into());
+    state.confirm_copy();
+    assert!(matches!(state.modal, Some(Modal::Copy(_))));
+    assert!(!state.is_syncing());
+
+    state.live_connected.insert(id.into());
+    state.confirm_copy();
+    assert!(matches!(state.modal, Some(Modal::Confirm(_))));
+    state.live_connected.remove(id);
+    state.confirm_action();
+    assert!(matches!(state.modal, Some(Modal::Copy(_))));
+    assert_eq!(state.accounts[1].link_count(), 3);
+    assert!(state.history.is_empty());
+    assert!(!state.is_syncing());
+
+    state.live_connected.insert(id.into());
+    state.confirm_copy();
+    state.confirm_action();
+    let request = state.take_pending_sync().pop().unwrap();
+    assert!(request.requires_live);
+    assert_eq!(request.scope, BookmarkScope::Account);
+    assert_eq!(request.desired.link_count(), 4);
 }
 
 #[test]
@@ -617,6 +730,34 @@ fn chrome_to_edge_shortcut_only_replaces_checked_edge_profiles() {
     let queued = state.take_pending_sync();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].account_id, "edge:Default");
+}
+
+#[test]
+fn restore_review_pins_the_selected_backup_and_cancel_leaves_bookmarks_alone() {
+    let mut state = state_with_accounts();
+    let backup = BackupInfo {
+        id: "selected".into(),
+        source_path: state.accounts[0].loaded.info.bookmarks_path.clone(),
+        backup_path: "selected/Bookmarks".into(),
+        manifest_path: "selected/manifest.json".into(),
+        created_at: "2026-01-02T03:04:05Z".into(),
+        byte_len: 100,
+    };
+    state.backups.push(backup.clone());
+    state.review_backup(&backup.id);
+    state.backups.clear();
+    let Some(Modal::Confirm(review)) = &state.modal else {
+        panic!("restore must require confirmation");
+    };
+    assert!(review.body.contains(&state.accounts[0].label()));
+    assert!(review.body.contains(&backup.created_at));
+    assert!(
+        matches!(&review.action, ConfirmAction::RestoreBackup(selected) if **selected == backup)
+    );
+    state.close_modal();
+    assert!(!state.is_syncing());
+    assert!(state.history.is_empty());
+    assert_eq!(state.accounts[0].staged.as_deref(), Some(&sample_file()));
 }
 
 #[test]

@@ -99,9 +99,10 @@ pub(super) fn modal_backups(
     } else {
         let rows: Vec<Element> = backups
             .iter()
-            .enumerate()
-            .map(|(i, backup)| {
+            .map(|backup| {
                 let matched = st.backup_account_match(backup);
+                let id = backup.id.clone();
+                let can_restore = matched.is_some_and(AccountState::editable);
                 let title = backup.created_at.clone();
                 let source = backup.source_path.display().to_string();
                 let size = format_bytes(backup.byte_len);
@@ -143,8 +144,9 @@ pub(super) fn modal_backups(
                         }
                         button {
                             class: "btn sm soft", r#type: "button",
-                            onclick: move |_| state.write().restore_backup(i),
-                            "{t.load_draft}"
+                            disabled: !can_restore,
+                            onclick: move |_| state.write().review_backup(&id),
+                            "{t.restore_now}"
                         }
                     }
                 }

@@ -1702,15 +1702,14 @@ fn atomic_write_failures_leave_destination_intact_and_clean_temp() {
     {
         let readonly_target = tmp.path().join("readonly-Bookmarks");
         fs::write(&readonly_target, b"original").unwrap();
-        let mut permissions = fs::metadata(&readonly_target).unwrap().permissions();
+        let original_permissions = fs::metadata(&readonly_target).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
         permissions.set_readonly(true);
         fs::set_permissions(&readonly_target, permissions).unwrap();
 
         let result = atomic_write(&readonly_target, b"replacement");
 
-        let mut permissions = fs::metadata(&readonly_target).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&readonly_target, permissions).unwrap();
+        fs::set_permissions(&readonly_target, original_permissions).unwrap();
 
         assert!(
             result.is_err(),

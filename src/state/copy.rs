@@ -37,6 +37,7 @@ pub struct CopyTargetView {
     pub avatar_data_url: Option<Arc<str>>,
     pub link_count: usize,
     pub checked: bool,
+    pub needs_connection: bool,
     pub added: usize,
 }
 
@@ -229,6 +230,8 @@ impl AppState {
                 browser: account.loaded.info.browser,
                 link_count: file.link_count(),
                 checked: target.checked,
+                needs_connection: account.needs_live_bridge()
+                    && !self.live_connected.contains(account.id()),
                 added: changes.added,
                 removed: changes.removed,
             });
@@ -243,7 +246,24 @@ impl AppState {
         self.review_replacement(dialog);
     }
 
+    fn copy_waiting_for_bridge(&self, dialog: &CopyDialog) -> bool {
+        dialog
+            .targets
+            .iter()
+            .filter(|t| t.checked && t.matches(dialog.browser_filter))
+            .any(|target| {
+                self.accounts.iter().any(|a| {
+                    a.id() == target.account_id
+                        && a.needs_live_bridge()
+                        && !self.live_connected.contains(a.id())
+                })
+            })
+    }
+
     fn review_replacement(&mut self, mut dialog: CopyDialog) {
+        if self.copy_waiting_for_bridge(&dialog) {
+            return;
+        }
         let Some(source) = self
             .accounts
             .iter()
@@ -281,6 +301,11 @@ impl AppState {
     }
 
     pub(super) fn apply_copy(&mut self, dialog: CopyDialog) {
+        // The connection may have closed while the confirmation was open.
+        if self.copy_waiting_for_bridge(&dialog) {
+            self.modal = Some(Modal::Copy(dialog));
+            return;
+        }
         if self.account_idx(&dialog.source_account).is_none() {
             self.show_toast("选中的内容已不存在，请重新选择。", ToastKind::Error, None);
             self.modal = None;
@@ -359,6 +384,6 @@ impl AppState {
         if !failures.is_empty() {
             msg.push_str(&format!("（{} 个目标失败）", failures.len()));
         }
-        self.show_toast(msg, ToastKind::Success, Some(ToastAction::Undo));
+        self.show_toast(msg, ToastKind::Info, Some(ToastAction::Undo));
     }
 }

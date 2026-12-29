@@ -281,6 +281,9 @@ fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetVie
                         div { class: "target-profile",
                             span { class: "target-name", "{display_name}" }
                             span { class: "target-links", "{lang.count_bookmarks(links)}" }
+                            if view.needs_connection {
+                                span { class: "sync-live-badge offline", "{t.live_disconnected}" }
+                            }
                         }
                         div { class: "target-email-line",
                             {browser_icon(view.browser, "xxs")}
@@ -344,7 +347,8 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
         .sum();
     let total_removed: usize = all_views.iter().map(|v| v.removed).sum();
     let affected = all_views.iter().filter(|v| v.added + v.removed > 0).count();
-    let can_copy = affected > 0;
+    let waiting = all_views.iter().any(|v| v.checked && v.needs_connection);
+    let can_copy = affected > 0 && !waiting;
     let btn_label = t.live_apply_btn;
 
     let rows: Vec<Element> = views
@@ -357,7 +361,7 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
             div {
                 class: "modal wide", role: "dialog", aria_modal: "true", aria_label: "{title}",
                 onclick: move |evt: MouseEvent| evt.stop_propagation(),
-                {modal_head(state, &title, t.live_connected_summary)}
+                {modal_head(state, &title, t.copy_modal_sub)}
                 div { class: "modal-body",
                     div { class: "copy-source",
                         {icon("copy", "sm")}
@@ -366,6 +370,9 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
                     div { class: "callout warn",
                         {icon("warning", "xs")}
                         span { "{note}" }
+                    }
+                    if waiting {
+                        {sync::bridge_setup(st)}
                     }
                     {transfer::destination_tabs(lang, state, dialog)}
                     if show_filter {

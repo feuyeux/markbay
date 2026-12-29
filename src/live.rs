@@ -12,19 +12,26 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use markbay_core::guard::{self, BrowserRunning};
+use markbay_core::guard;
 use markbay_core::live_bridge::{
     file_semantic_digest, merge_live_into_file, AccountHint, BookmarkScope, BridgeEvent,
     LiveBridge, ScopeSnapshots,
 };
 use markbay_core::model::{BookmarksFile, Browser};
-use markbay_core::service::{self, SaveTarget, WorkspaceSnapshot};
+use markbay_core::service::{self, WorkspaceSnapshot};
 
-use crate::state::AppState;
+use crate::state::{AppState, SyncRequest};
+
+mod disk;
 
 struct Runtime {
     bridge: LiveBridge,
     rx: Receiver<BridgeEvent>,
+    events: BridgeEvents,
+}
+
+#[derive(Default)]
+struct BridgeEvents {
     completed: HashMap<(String, u64), Result<ScopeSnapshots, String>>,
     remote_updates: HashMap<String, ScopeSnapshots>,
 }
@@ -104,8 +111,7 @@ pub fn start(snapshot: &WorkspaceSnapshot) -> Result<(), String> {
             *cell = Some(Runtime {
                 bridge,
                 rx,
-                completed: HashMap::new(),
-                remote_updates: HashMap::new(),
+                events: BridgeEvents::default(),
             });
             Ok(())
         }
@@ -177,7 +183,7 @@ pub fn wait_applied(
                 return Err("实时同步服务尚未启动，请重启 MarkBay。".to_string());
             };
             pump(runtime);
-            if let Some(result) = runtime.completed.remove(&key) {
+            if let Some(result) = runtime.events.completed.remove(&key) {
                 return result;
             }
             if !runtime.bridge.is_connected(account_id) {
@@ -188,7 +194,7 @@ pub fn wait_applied(
             let cell = runtime_cell();
             if let Ok(mut cell) = cell.lock() {
                 if let Some(runtime) = cell.as_mut() {
-                    runtime.completed.remove(&key);
+                    runtime.events.completed.remove(&key);
                 }
             }
             return Err("等待浏览器实时同步响应超时；请在扩展弹窗中确认已连接后重试。".to_string());
@@ -210,7 +216,7 @@ pub fn refresh_accounts(hints: Vec<AccountHint>) {
     };
     let events = runtime.bridge.update_accounts(hints);
     for event in events {
-        record_event(runtime, event);
+        record_event(&mut runtime.events, event);
     }
     pump(runtime);
 }
@@ -225,7 +231,7 @@ pub fn poll_idle() {
     }
 }
 
-pub fn drain_remote_updates() -> Vec<(String, ScopeSnapshots)> {
+pub fn drain_remote_updates(state: &AppState) -> Vec<(String, ScopeSnapshots)> {
     let cell = runtime_cell();
     let Ok(mut cell) = cell.lock() else {
         return Vec::new();
@@ -234,7 +240,13 @@ pub fn drain_remote_updates() -> Vec<(String, ScopeSnapshots)> {
         return Vec::new();
     };
     pump(runtime);
-    runtime.remote_updates.drain().collect()
+    // Keep changes that arrived after an acknowledgement until the UI has
+    // committed the batch, even when another profile takes longer to finish.
+    runtime
+        .events
+        .remote_updates
+        .extract_if(|id, _| !state.account_syncing(id))
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,26 +303,42 @@ pub struct BatchApplyOutcome {
 /// Apply a batch of `SyncRequest`s cleanly without lock contention or repeated
 /// browser restarts:
 /// - Connected accounts are pipelined through `MarkBay-Bridge` in parallel.
-/// - Disconnected accounts are grouped by browser so each browser is quit once,
+/// - Cloud-backed accounts need a browser acknowledgement. A verified disk
+///   replacement can still be reverted by Chrome at startup.
+/// - Disconnected local accounts are grouped by browser so each browser is quit once,
 ///   all its target profiles are written in one `service::save_targets` pass,
 ///   `MarkBay-Bridge` is propagated to all profiles of that browser, and the
 ///   browser is relaunched once afterwards.
-pub fn apply_batch_blocking(
-    data_dir: &Path,
-    requests: Vec<crate::state::SyncRequest>,
-) -> Vec<BatchApplyOutcome> {
-    let mut bridge_reqs: Vec<crate::state::SyncRequest> = Vec::new();
-    let mut disk_by_browser: HashMap<Browser, Vec<crate::state::SyncRequest>> = HashMap::new();
+pub fn apply_batch_blocking(data_dir: &Path, requests: Vec<SyncRequest>) -> Vec<BatchApplyOutcome> {
+    let mut bridge_reqs: Vec<SyncRequest> = Vec::new();
+    let mut disk_by_browser: HashMap<Browser, Vec<SyncRequest>> = HashMap::new();
+    let mut outcomes = Vec::new();
 
     for req in requests {
         if is_connected(&req.account_id) {
             bridge_reqs.push(req);
+        } else if req.requires_live {
+            outcomes.push(BatchApplyOutcome {
+                account_id: req.account_id,
+                edit_seq: req.edit_seq,
+                result: Err(
+                    "该账号未连接实时同步。请在目标浏览器账号中加载 MarkBay-Bridge，连接后重试。"
+                        .into(),
+                ),
+            });
         } else {
             disk_by_browser.entry(req.browser).or_default().push(req);
         }
     }
 
-    let mut outcomes = apply_bridge_batch(data_dir, &bridge_reqs);
+    outcomes.extend(apply_bridge_batch(bridge_reqs.iter(), |req| {
+        maybe_backup_before_live_apply(
+            &req.account_id,
+            &req.bookmarks_path,
+            data_dir,
+            req.backup_policy,
+        )
+    }));
 
     if disk_by_browser.is_empty() {
         return outcomes;
@@ -331,7 +359,7 @@ pub fn apply_batch_blocking(
     };
 
     for (browser, reqs) in disk_by_browser {
-        outcomes.extend(apply_disk_browser_batch(browser, reqs, data_dir));
+        outcomes.extend(disk::apply_disk_browser_batch(browser, reqs, data_dir));
     }
 
     outcomes
@@ -339,40 +367,27 @@ pub fn apply_batch_blocking(
 
 /// Pipeline `push_tree` across all connected requests first so multiple open
 /// browser profiles apply their bookmarks concurrently, then collect their acks.
-fn apply_bridge_batch(
-    data_dir: &Path,
-    reqs: &[crate::state::SyncRequest],
+fn apply_bridge_batch<'a>(
+    reqs: impl ExactSizeIterator<Item = &'a SyncRequest>,
+    backup: impl Fn(&SyncRequest) -> Result<bool, String>,
 ) -> Vec<BatchApplyOutcome> {
-    if reqs.is_empty() {
-        return Vec::new();
-    }
-    let mut outcomes: Vec<BatchApplyOutcome> = Vec::with_capacity(reqs.len());
-    let mut in_flight: Vec<(&crate::state::SyncRequest, u64, bool)> =
-        Vec::with_capacity(reqs.len());
+    let mut outcomes = Vec::with_capacity(reqs.len());
+    let mut in_flight = Vec::with_capacity(reqs.len());
 
+    let outcome = |req: &SyncRequest, result| BatchApplyOutcome {
+        account_id: req.account_id.clone(),
+        edit_seq: req.edit_seq,
+        result,
+    };
     for req in reqs {
-        match maybe_backup_before_live_apply(
-            &req.account_id,
-            &req.bookmarks_path,
-            data_dir,
-            req.backup_policy,
-        ) {
-            Ok(backed_up) => {
-                let revision = next_revision();
-                match push_tree(&req.account_id, req.scope, revision, req.desired.as_ref()) {
-                    Ok(()) => in_flight.push((req, revision, backed_up)),
-                    Err(err) => outcomes.push(BatchApplyOutcome {
-                        account_id: req.account_id.clone(),
-                        edit_seq: req.edit_seq,
-                        result: Err(err),
-                    }),
-                }
-            }
-            Err(err) => outcomes.push(BatchApplyOutcome {
-                account_id: req.account_id.clone(),
-                edit_seq: req.edit_seq,
-                result: Err(err),
-            }),
+        let revision = next_revision();
+        let sent = backup(req).and_then(|backed_up| {
+            push_tree(&req.account_id, req.scope, revision, &req.desired)?;
+            Ok(backed_up)
+        });
+        match sent {
+            Ok(backed_up) => in_flight.push((req, revision, backed_up)),
+            Err(err) => outcomes.push(outcome(req, Err(err))),
         }
     }
 
@@ -381,20 +396,20 @@ fn apply_bridge_batch(
             res.backed_up = backed_up;
             res
         });
-        outcomes.push(BatchApplyOutcome {
-            account_id: req.account_id.clone(),
-            edit_seq: req.edit_seq,
-            result,
-        });
+        outcomes.push(outcome(req, result));
     }
     outcomes
 }
 
-fn finish_bridge_applied(
-    req: &crate::state::SyncRequest,
-    revision: u64,
-) -> Result<LiveApplyResult, String> {
+fn finish_bridge_applied(req: &SyncRequest, revision: u64) -> Result<LiveApplyResult, String> {
     let snapshots = wait_applied(&req.account_id, revision, Duration::from_secs(30))?;
+    verify_bridge_readback(req, &snapshots)
+}
+
+fn verify_bridge_readback(
+    req: &SyncRequest,
+    snapshots: &ScopeSnapshots,
+) -> Result<LiveApplyResult, String> {
     let live_roots = snapshots.select(req.scope).ok_or_else(|| {
         "浏览器已返回同步结果，但没有对应的书签目录；请重新扫描账号。".to_string()
     })?;
@@ -406,6 +421,13 @@ fn finish_bridge_applied(
     merged
         .validate()
         .map_err(|err| format!("浏览器已应用更改，但本地状态校验失败：{err}"))?;
+    if !markbay_core::ops::semantic_equal(&req.desired, &merged) {
+        return Err(format!(
+            "浏览器回读内容与目标不一致（目标 {} 条书签，实际 {} 条）。请检查浏览器账号并重新扫描。",
+            req.desired.link_count(),
+            merged.link_count()
+        ));
+    }
     Ok(LiveApplyResult {
         file: merged,
         baseline_sha256: req.baseline_sha256.clone(),
@@ -413,144 +435,28 @@ fn finish_bridge_applied(
     })
 }
 
-fn apply_disk_browser_batch(
-    browser: Browser,
-    reqs: Vec<crate::state::SyncRequest>,
-    data_dir: &Path,
-) -> Vec<BatchApplyOutcome> {
-    let was_running = guard::browser_running().is_running(browser);
-    let exe_hint = if was_running {
-        let hint = guard::capture_browser_exe(browser);
-        if let Err(err) = guard::quit_browser(browser) {
-            return reqs
-                .into_iter()
-                .map(|req| BatchApplyOutcome {
-                    account_id: req.account_id,
-                    edit_seq: req.edit_seq,
-                    result: Err(err.clone()),
-                })
-                .collect();
-        }
-        hint
-    } else {
-        None
-    };
-
-    let targets: Vec<SaveTarget> = reqs
-        .iter()
-        .map(|req| SaveTarget {
-            account_id: req.account_id.clone(),
-            browser: req.browser,
-            bookmarks_path: req.bookmarks_path.clone(),
-            baseline_sha256: req.baseline_sha256.clone(),
-            base_file: req.base_file.clone(),
-            file: Arc::clone(&req.desired),
-        })
-        .collect();
-    let save_outcomes = service::save_targets(&targets, BrowserRunning::default(), data_dir);
-
-    let profile_targets = profile_dirs_for(browser);
-    if !profile_targets.is_empty() {
-        let donors = donor_dirs_preferring(browser);
-        let _ =
-            markbay_core::live_bridge::propagate_extension_to_profiles(&donors, &profile_targets);
-    }
-
-    if was_running {
-        let _ = guard::launch_browser(browser, exe_hint.as_deref());
-    }
-
-    let mut bridge_replayed = if was_running {
-        replay_newly_connected_profiles(&reqs, data_dir)
-    } else {
-        HashMap::new()
-    };
-
-    reqs.into_iter()
-        .zip(save_outcomes)
-        .map(|(req, save_out)| {
-            let result = if let Some(applied) = bridge_replayed.remove(&req.account_id) {
-                Ok(applied)
-            } else if save_out.ok {
-                Ok(LiveApplyResult {
-                    file: save_out
-                        .saved_file
-                        .unwrap_or_else(|| (*req.desired).clone()),
-                    baseline_sha256: save_out.new_baseline_sha256,
-                    backed_up: save_out.backup_path.is_some(),
-                })
-            } else {
-                Err(save_out
-                    .error
-                    .unwrap_or_else(|| "写入浏览器书签失败，请重试。".to_string()))
-            };
-            BatchApplyOutcome {
-                account_id: req.account_id,
-                edit_seq: req.edit_seq,
-                result,
-            }
-        })
-        .collect()
-}
-
-/// Wait briefly after browser relaunch for any open target profiles to connect
-/// over `MarkBay-Bridge` and replay the desired tree via `chrome.bookmarks` so
-/// Cloud Sync records deletions permanently. Exits early once connections settle
-/// instead of always blocking for the full timeout on closed profiles.
-fn replay_newly_connected_profiles(
-    reqs: &[crate::state::SyncRequest],
-    data_dir: &Path,
-) -> HashMap<String, LiveApplyResult> {
-    let mut replayed: HashMap<String, LiveApplyResult> = HashMap::new();
-    let hard_deadline = Instant::now() + Duration::from_secs(5);
-    let mut settle_deadline = hard_deadline;
-    let mut pending_ids: HashSet<String> = reqs.iter().map(|r| r.account_id.clone()).collect();
-
-    while !pending_ids.is_empty() {
-        let now = Instant::now();
-        if now >= hard_deadline || now >= settle_deadline {
-            break;
-        }
-        poll_idle();
-        let ready: Vec<&crate::state::SyncRequest> = reqs
-            .iter()
-            .filter(|r| pending_ids.contains(&r.account_id) && is_connected(&r.account_id))
-            .collect();
-        if !ready.is_empty() {
-            let owned: Vec<crate::state::SyncRequest> = ready.into_iter().cloned().collect();
-            for req in &owned {
-                pending_ids.remove(&req.account_id);
-            }
-            for outcome in apply_bridge_batch(data_dir, &owned) {
-                if let Ok(applied) = outcome.result {
-                    replayed.insert(outcome.account_id, applied);
-                }
-            }
-            settle_deadline = (Instant::now() + Duration::from_millis(1500)).min(hard_deadline);
-        } else {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-    }
-    replayed
-}
-
-fn record_event(runtime: &mut Runtime, event: BridgeEvent) {
+fn record_event(events: &mut BridgeEvents, event: BridgeEvent) {
     match event {
         BridgeEvent::TreeApplied {
             account_id,
             revision,
             result,
         } => {
-            runtime.completed.insert((account_id, revision), result);
+            // A successful readback supersedes earlier snapshots (including
+            // the initial hello) still waiting for the next UI poll.
+            if result.is_ok() {
+                events.remote_updates.remove(&account_id);
+            }
+            events.completed.insert((account_id, revision), result);
         }
         BridgeEvent::Connected {
             account_id, scopes, ..
         }
         | BridgeEvent::RemoteTreeChanged { account_id, scopes } => {
-            runtime.remote_updates.insert(account_id, scopes);
+            events.remote_updates.insert(account_id, scopes);
         }
         BridgeEvent::Disconnected { account_id } => {
-            runtime.remote_updates.remove(&account_id);
+            events.remote_updates.remove(&account_id);
         }
     }
 }
@@ -558,73 +464,42 @@ fn record_event(runtime: &mut Runtime, event: BridgeEvent) {
 fn pump(runtime: &mut Runtime) {
     loop {
         match runtime.rx.try_recv() {
-            Ok(event) => record_event(runtime, event),
+            Ok(event) => record_event(&mut runtime.events, event),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => break,
         }
     }
 }
 
-fn hint_for(
-    account_id: String,
-    browser: markbay_core::model::Browser,
-    profile_dir: std::path::PathBuf,
-    preferred_scope: BookmarkScope,
-    semantic_digest: Option<String>,
-) -> AccountHint {
+fn hint_for(account: &service::LoadedAccount) -> AccountHint {
     AccountHint {
-        account_id,
-        browser,
-        profile_dir,
-        preferred_scope,
-        semantic_digest,
+        account_id: account.info.id.clone(),
+        browser: account.info.browser,
+        profile_dir: account.info.profile_dir.clone(),
+        preferred_scope: scope_for(account),
+        semantic_digest: account.file.as_deref().map(file_semantic_digest),
     }
 }
 
 pub fn hints_from_snapshot(snapshot: &WorkspaceSnapshot) -> Vec<AccountHint> {
-    snapshot
-        .accounts
-        .iter()
-        .map(|account| {
-            hint_for(
-                account.info.id.clone(),
-                account.info.browser,
-                account.info.profile_dir.clone(),
-                if account.info.account_bookmarks {
-                    BookmarkScope::Account
-                } else {
-                    BookmarkScope::Local
-                },
-                account.file.as_deref().map(file_semantic_digest),
-            )
-        })
-        .collect()
+    snapshot.accounts.iter().map(hint_for).collect()
 }
 
 pub fn hints_from_state(state: &AppState) -> Vec<AccountHint> {
     state
         .accounts
         .iter()
-        .map(|account| {
-            hint_for(
-                account.id().to_string(),
-                account.loaded.info.browser,
-                account.loaded.info.profile_dir.clone(),
-                if account.loaded.info.account_bookmarks {
-                    BookmarkScope::Account
-                } else {
-                    BookmarkScope::Local
-                },
-                account.loaded.file.as_deref().map(file_semantic_digest),
-            )
-        })
+        .map(|account| hint_for(&account.loaded))
         .collect()
 }
 
-pub fn scope_for(account: &crate::state::AccountState) -> BookmarkScope {
-    if account.loaded.info.account_bookmarks {
+pub fn scope_for(account: &service::LoadedAccount) -> BookmarkScope {
+    if account.info.account_bookmarks {
         BookmarkScope::Account
     } else {
         BookmarkScope::Local
     }
 }
+
+#[cfg(test)]
+mod tests;

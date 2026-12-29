@@ -12,13 +12,12 @@ impl AppState {
             return;
         };
         account.edit_seq = account.edit_seq.wrapping_add(1);
-        account.syncing = true;
-        let account_id = account.id().to_string();
         let req = SyncRequest {
-            account_id: account_id.clone(),
+            account_id: account.id().to_string(),
             browser: account.loaded.info.browser,
             edit_seq: account.edit_seq,
-            scope: crate::live::scope_for(account),
+            scope: crate::live::scope_for(&account.loaded),
+            requires_live: account.needs_live_bridge(),
             bookmarks_path: account.loaded.info.bookmarks_path.clone(),
             baseline_sha256: account.loaded.baseline_sha256.clone(),
             base_file: account.loaded.file.clone(),
@@ -28,7 +27,7 @@ impl AppState {
         if let Some(existing) = self
             .pending_sync
             .iter_mut()
-            .find(|item| item.account_id == account_id)
+            .find(|item| item.account_id == req.account_id)
         {
             let merged_policy = if existing.backup_policy == BackupPolicy::Always
                 || req.backup_policy == BackupPolicy::Always
@@ -48,7 +47,19 @@ impl AppState {
     }
 
     pub fn take_pending_sync(&mut self) -> Vec<SyncRequest> {
-        std::mem::take(&mut self.pending_sync)
+        let accounts = &mut self.accounts;
+        self.pending_sync
+            .extract_if(.., |req| {
+                let Some(account) = accounts.iter_mut().find(|a| a.id() == req.account_id) else {
+                    return false;
+                };
+                if account.in_flight.is_some() {
+                    return false;
+                }
+                account.in_flight = Some((req.edit_seq, Arc::clone(&req.desired)));
+                true
+            })
+            .collect()
     }
 
     pub fn finish_live_sync(
@@ -60,24 +71,43 @@ impl AppState {
         let Some(i) = self.account_idx(account_id) else {
             return;
         };
-        if self.accounts[i].edit_seq != edit_seq {
+        let account = &mut self.accounts[i];
+        let Some((_, sent)) = account.in_flight.take_if(|(seq, _)| *seq == edit_seq) else {
             return;
-        }
-        self.accounts[i].syncing = false;
+        };
         match result {
             Ok((merged, new_baseline)) => {
                 let arc = Arc::new(merged);
-                self.accounts[i].staged = Some(Arc::clone(&arc));
-                self.accounts[i].loaded.file = Some(arc);
+                account.loaded.file = Some(Arc::clone(&arc));
                 if new_baseline.is_some() {
-                    self.accounts[i].loaded.baseline_sha256 = new_baseline;
+                    account.loaded.baseline_sha256 = new_baseline;
                 }
                 self.hints_epoch = self.hints_epoch.wrapping_add(1);
+                // Advance the rollback point without replacing a newer edit.
+                if let Some(next) = self
+                    .pending_sync
+                    .iter_mut()
+                    .find(|r| r.account_id == account_id)
+                {
+                    if ops::semantic_equal(&sent, &arc) {
+                        next.desired = Arc::new(ops::rebase_metadata(&sent, &next.desired, &arc));
+                    }
+                    next.base_file = Some(arc);
+                    next.baseline_sha256 = account.loaded.baseline_sha256.clone();
+                    account.staged = Some(Arc::clone(&next.desired));
+                    // Wake the dispatcher even if it already polled the queued edit.
+                    self.sync_tick = self.sync_tick.wrapping_add(1);
+                } else {
+                    account.staged = Some(arc);
+                }
                 if account_id == self.current {
                     self.ensure_view_valid();
                 }
             }
             Err(err) => {
+                // A queued full tree also contains the rejected edit. Retrying
+                // after reconnect could bypass a disk conflict.
+                self.pending_sync.retain(|req| req.account_id != account_id);
                 self.accounts[i].staged = self.accounts[i].loaded.file.clone();
                 if account_id == self.current {
                     self.selection.clear();
@@ -95,19 +125,24 @@ impl AppState {
         }
     }
 
-    pub fn apply_remote_snapshot(&mut self, account_id: &str, scopes: &ScopeSnapshots) {
-        let Some(i) = self.account_idx(account_id) else {
-            return;
-        };
-        if self.accounts[i].syncing
+    pub fn account_syncing(&self, account_id: &str) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.id() == account_id && a.in_flight.is_some())
             || self
                 .pending_sync
                 .iter()
                 .any(|req| req.account_id == account_id)
-        {
+    }
+
+    pub fn apply_remote_snapshot(&mut self, account_id: &str, scopes: &ScopeSnapshots) {
+        if self.account_syncing(account_id) {
             return;
         }
-        let scope = crate::live::scope_for(&self.accounts[i]);
+        let Some(i) = self.account_idx(account_id) else {
+            return;
+        };
+        let scope = crate::live::scope_for(&self.accounts[i].loaded);
         let Some(live_roots) = scopes.select(scope) else {
             return;
         };
@@ -160,14 +195,36 @@ impl AppState {
         }
     }
 
-    pub fn restore_backup(&mut self, backup_index: usize) {
-        let Some(backup) = self.backups.get(backup_index).cloned() else {
+    pub fn review_backup(&mut self, id: &str) {
+        let Some(backup) = self.backups.iter().find(|backup| backup.id == id) else {
             if let Some(Modal::Backups(dialog)) = self.modal.as_mut() {
                 dialog.error = Some("找不到这条备份，请重新载入备份列表。".to_string());
             }
             return;
         };
-        let snapshot = match service::load_backup_snapshot(&backup) {
+        let Some(account) = self.backup_account_match(backup).filter(|a| a.editable()) else {
+            return;
+        };
+        let t = crate::i18n::tr(self.lang);
+        self.modal = Some(Modal::Confirm(ConfirmDialog {
+            title: t.backups_restore.into(),
+            body: format!(
+                "{} · {}\n{}\n\n{}",
+                account.label(),
+                backup.created_at,
+                backup.source_path.display(),
+                t.backups_note
+            ),
+            confirm_label: t.restore_now.into(),
+            // A background save can reorder the backup list during review.
+            action: ConfirmAction::RestoreBackup(Box::new(backup.clone())),
+        }));
+        self.after_render_js(js_focus_modal());
+    }
+
+    pub(super) fn restore_backup(&mut self, backup: &BackupInfo) {
+        self.modal = Some(Modal::Backups(BackupsDialog { error: None }));
+        let snapshot = match service::load_backup_snapshot(backup) {
             Ok(file) => file,
             Err(err) => {
                 if let Some(Modal::Backups(dialog)) = self.modal.as_mut() {
@@ -202,8 +259,8 @@ impl AppState {
         self.ensure_view_valid();
         self.after_render_js(format!("{} {}", js_focus_root(), js_scroll_top()));
         self.show_toast(
-            format!("已将备份恢复并实时同步到 {label}。"),
-            ToastKind::Success,
+            format!("{} · {label}", crate::i18n::tr(self.lang).live_syncing),
+            ToastKind::Info,
             Some(ToastAction::Undo),
         );
     }

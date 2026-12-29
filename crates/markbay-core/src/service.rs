@@ -358,10 +358,22 @@ fn save_one(
         // on startup and rebuilds the encrypted twin from it.
         if let Some(name) = target.bookmarks_path.file_name().and_then(|n| n.to_str()) {
             let bak = target.bookmarks_path.with_file_name(format!("{name}.bak"));
-            let _ = fs::copy(&target.bookmarks_path, bak);
+            if let Err(err) = fs::copy(&target.bookmarks_path, &bak) {
+                eprintln!(
+                    "MarkBay: saved bookmarks but could not update {}: {err}",
+                    bak.display()
+                );
+            }
         }
         for sibling in encrypted_bookmarks_siblings(&target.bookmarks_path) {
-            let _ = fs::remove_file(sibling);
+            if let Err(err) = fs::remove_file(&sibling) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "MarkBay: the browser may reload stale bookmarks from {}: {err}",
+                        sibling.display()
+                    );
+                }
+            }
         }
     }
     outcome

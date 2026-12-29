@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) fn bridge_setup(st: &AppState) -> Element {
+    let t = tr(st.lang);
+    let dir = st.data_dir.join(markbay_core::live_bridge::BRIDGE_DIR_NAME);
+    let path = dir.display().to_string();
+    rsx! {
+        div { class: "callout warn bridge-setup",
+            {icon("warning", "sm")}
+            div { class: "callout-main",
+                if let Some(err) = &st.live_error {
+                    "{err}"
+                } else {
+                    div { "{t.bridge_setup}" }
+                    code { "{path}" }
+                }
+            }
+        }
+    }
+}
+
 /// Full-width cloud-sync overview: which accounts can reach other devices via
 /// Chrome Sync / Edge Sync, and how saving local files fits into that flow.
 pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element {
@@ -78,6 +97,8 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
                             {icon("cloud", "xxs")}
                             "{t.live_sync}"
                         }
+                    } else if account.needs_live_bridge() {
+                        span { class: "sync-live-badge offline", "{t.live_disconnected}" }
                     }
                 }
             }
@@ -97,6 +118,9 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
                 {modal_head(state, t.sync_title, t.sync_sub)}
                 div { class: "modal-body",
                     {transfer::cross_browser_button(st, state)}
+                    if st.accounts.iter().any(|a| a.needs_live_bridge() && !st.live_connected.contains(a.id())) {
+                        {bridge_setup(st)}
+                    }
                     div { class: "sync-overview",
                         span { class: "sync-overview-label", "{summary}" }
                     }

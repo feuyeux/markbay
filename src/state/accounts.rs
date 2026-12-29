@@ -25,7 +25,7 @@ impl AppState {
     }
 
     pub fn is_syncing(&self) -> bool {
-        self.accounts.iter().any(|a| a.syncing)
+        !self.pending_sync.is_empty() || self.accounts.iter().any(|a| a.in_flight.is_some())
     }
 
     pub fn empty_account_count(&self) -> usize {

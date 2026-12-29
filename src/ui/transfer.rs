@@ -10,7 +10,7 @@ pub(super) fn cross_browser_button(st: &AppState, mut state: Signal<AppState>) -
     rsx! {
         button {
             class: "cross-browser-copy", r#type: "button",
-            title: "{t.live_connected_summary}",
+            title: "{t.copy_modal_sub}",
             onclick: move |_| state.write().open_cross_browser_copy(),
             {browser_icon(from, "xs")}
             "{from.label()} → "
