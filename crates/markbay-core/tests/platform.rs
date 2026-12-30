@@ -2127,6 +2127,64 @@ fn cloud_sync_flags_follow_chrome_edge_profile_metadata() {
 }
 
 #[test]
+fn modern_chrome_sync_and_encrypted_account_bookmarks_detected() {
+    let tmp = TempDir::new().unwrap();
+    let chrome_root = make_root(tmp.path(), "Chrome");
+    write_local_state(
+        &chrome_root,
+        &json!({
+            "profile": {
+                "info_cache": {
+                    "Butter": { "name": "Butter", "user_name": "butter@example.com" },
+                    "KeepAll": { "name": "KeepAll", "user_name": "all@example.com" },
+                    "EncOnly": { "name": "EncOnly", "user_name": "enc@example.com" }
+                }
+            }
+        }),
+    );
+    // Chrome 128+ per-account selected types override legacy sync.bookmarks = false.
+    make_profile(
+        &chrome_root,
+        "Butter",
+        Some(b"bookmarks"),
+        Some(json!({
+            "sync": {
+                "bookmarks": false,
+                "selected_types_per_account": {
+                    "gaia-hash-1": { "bookmarks": true }
+                }
+            }
+        })),
+    );
+    make_profile(
+        &chrome_root,
+        "KeepAll",
+        Some(b"bookmarks"),
+        Some(json!({
+            "sync": { "keep_everything_synced": true }
+        })),
+    );
+    make_profile(&chrome_root, "EncOnly", Some(b"bookmarks"), None);
+    fs::write(
+        chrome_root
+            .join("EncOnly")
+            .join("EncryptedAccountBookmarks2"),
+        b"encrypted",
+    )
+    .unwrap();
+
+    let discovery = discover_accounts(&BrowserRoots {
+        chrome: Some(chrome_root),
+        edge: None,
+    });
+    assert!(account(&discovery, "chrome:Butter").browser_sync);
+    assert!(account(&discovery, "chrome:Butter").sync_enabled);
+    assert!(account(&discovery, "chrome:KeepAll").browser_sync);
+    assert!(account(&discovery, "chrome:KeepAll").sync_enabled);
+    assert!(account(&discovery, "chrome:EncOnly").sync_enabled);
+}
+
+#[test]
 fn avatar_loader_rejects_oversize_and_linked_files() {
     let tmp = TempDir::new().unwrap();
     let chrome_root = make_root(tmp.path(), "Chrome");

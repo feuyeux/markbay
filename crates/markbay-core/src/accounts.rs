@@ -229,6 +229,24 @@ impl AccountInfo {
             LOCAL_ACCOUNT_LABEL
         }
     }
+
+    /// Sibling bookmark store in the same profile directory (`Bookmarks` when
+    /// active is `AccountBookmarks`, or `AccountBookmarks` when active is
+    /// `Bookmarks`).
+    pub fn secondary_bookmarks_path(&self) -> Option<PathBuf> {
+        secondary_bookmarks_path_for(&self.bookmarks_path)
+    }
+}
+
+/// Resolve the sibling Chromium bookmark file next to `primary`.
+pub fn secondary_bookmarks_path_for(primary: &Path) -> Option<PathBuf> {
+    let name = primary.file_name().and_then(OsStr::to_str)?;
+    let sibling = match name {
+        ACCOUNT_BOOKMARKS_FILE_NAME => BOOKMARKS_FILE_NAME,
+        BOOKMARKS_FILE_NAME => ACCOUNT_BOOKMARKS_FILE_NAME,
+        _ => return None,
+    };
+    Some(primary.with_file_name(sibling))
 }
 
 /// Result of scanning both browsers. `accounts` is already grouped/ordered;
@@ -383,6 +401,8 @@ struct PrefsInfo {
     profile_name: Option<String>,
     sync_bookmarks: Option<bool>,
     sync_bookmarks_status: Option<bool>,
+    sync_selected_bookmarks_per_account: Option<bool>,
+    sync_keep_everything: Option<bool>,
     sync_has_setup_completed: Option<bool>,
     sync_has_been_enabled: Option<bool>,
 }
@@ -705,10 +725,30 @@ fn parse_preferences(value: &Value) -> PrefsInfo {
         info.sync_bookmarks_status = sync
             .pointer("/data_type_status_for_sync_to_signin/bookmarks")
             .and_then(json_bool);
+        info.sync_selected_bookmarks_per_account =
+            parse_selected_bookmarks_per_account(sync.get("selected_types_per_account"));
+        info.sync_keep_everything = sync.get("keep_everything_synced").and_then(json_bool);
         info.sync_has_setup_completed = sync.get("has_setup_completed").and_then(json_bool);
         info.sync_has_been_enabled = sync.get("has_been_enabled").and_then(json_bool);
     }
     info
+}
+
+/// Chrome 128+ (sign-in account storage / Butter) records per-account enabled
+/// sync types under `sync.selected_types_per_account.<gaia_hash>`.
+fn parse_selected_bookmarks_per_account(value: Option<&Value>) -> Option<bool> {
+    let accounts = value?.as_object()?;
+    for entry in accounts.values() {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let explicit = map.get("bookmarks").and_then(json_bool);
+        let all = map.get("keep_everything_synced").and_then(json_bool);
+        if explicit == Some(true) || (all == Some(true) && explicit != Some(false)) {
+            return Some(true);
+        }
+    }
+    None
 }
 
 fn primary_account_info(items: &[Value]) -> Option<(Option<String>, Option<String>)> {
@@ -770,8 +810,9 @@ fn build_account(
     let (bookmarks_path, has_bookmarks) = resolve_bookmarks_file(&profile_dir);
     let account_bookmarks =
         bookmarks_path.file_name() == Some(OsStr::new(ACCOUNT_BOOKMARKS_FILE_NAME));
+    let encrypted_account = has_encrypted_account_bookmarks(&profile_dir);
     let browser_sync = browser_sync_enabled(browser, meta, prefs);
-    let sync_enabled = browser_sync || account_bookmarks;
+    let sync_enabled = browser_sync || account_bookmarks || encrypted_account;
     let avatar = load_profile_avatar(&profile_dir, browser, meta);
 
     AccountInfo {
@@ -800,16 +841,26 @@ fn build_account(
 /// * Otherwise `sync.has_setup_completed` / `sync.has_been_enabled` and Edge's
 ///   `edge_sync_enabled` are used as fallbacks.
 fn browser_sync_enabled(browser: Browser, meta: Option<&ProfileMeta>, prefs: &PrefsInfo) -> bool {
+    if prefs.sync_selected_bookmarks_per_account == Some(true) {
+        return true;
+    }
     if let Some(enabled) = prefs.sync_bookmarks_status.or(prefs.sync_bookmarks) {
         return enabled;
     }
-    let setup_done =
-        prefs.sync_has_setup_completed == Some(true) || prefs.sync_has_been_enabled == Some(true);
+    let setup_done = prefs.sync_keep_everything == Some(true)
+        || prefs.sync_has_setup_completed == Some(true)
+        || prefs.sync_has_been_enabled == Some(true);
     if browser == Browser::Edge {
         setup_done || meta.and_then(|meta| meta.edge_sync_enabled) == Some(true)
     } else {
         setup_done
     }
+}
+
+fn has_encrypted_account_bookmarks(profile_dir: &Path) -> bool {
+    ["EncryptedAccountBookmarks2", "EncryptedAccountBookmarks"]
+        .iter()
+        .any(|name| profile_dir.join(name).is_file())
 }
 
 /// File names Chromium uses for the cached account picture when
