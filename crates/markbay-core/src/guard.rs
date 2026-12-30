@@ -5,18 +5,14 @@
 //! bookmarks model in memory and would overwrite external changes). Passive
 //! detection (`browser_running`) is read-only and never terminates a process.
 //!
-//! The user may explicitly click "退出 Chrome / Edge" (`quit_browser`) to close
-//! a browser before saving. That function first asks main browser processes to
-//! close gracefully (WM_CLOSE on Windows / SIGTERM elsewhere), then terminates
-//! remaining non-WebView background processes of that browser so no startup
-//! daemon can overwrite the file afterwards.
+//! Autosaves only inspect process state. The separate explicit quit API
+//! requests a graceful exit and never escalates to forced termination.
 //!
 //! ## Process matching and "running"
 //!
 //! Chromium keeps several processes alive for one browser session. Helper,
 //! renderer, GPU, background/startup-boost and crashpad-handler processes are
-//! all matched by `process_matches` / `collect_browser_pids` (and cleaned up by
-//! `quit_browser`):
+//! all matched by `process_matches` / `collect_browser_pids`:
 //!
 //! * Windows: `chrome.exe`, `msedge.exe` (renderers/GPU/background processes
 //!   also run under these names).
@@ -326,31 +322,17 @@ fn request_graceful_quit(system: &System, browser: Browser, pids: &[Pid]) {
     }
 }
 
-fn force_quit(system: &System, browser: Browser, pids: &[Pid]) {
-    let ignored = ignored_webview_pids(system);
-    for pid in pids {
-        if !process_still_belongs_to_browser(system, &ignored, *pid, browser) {
-            continue;
-        }
-        let Some(process) = system.process(*pid) else {
-            continue;
-        };
-        #[cfg(target_os = "windows")]
-        {
-            let _ = process;
-            let pid_str = pid.as_u32().to_string();
-            // Avoid /T: collect_browser_pids already lists non-WebView browser
-            // processes; killing whole child trees could terminate unrelated apps.
-            let _ = run_taskkill(&["/PID", &pid_str, "/F"]);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = process.kill();
-        }
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum BrowserError {
+    #[error("无法读取系统进程列表，无法确认浏览器是否已退出。")]
+    ProcessList,
+    #[error("{0} 仍在运行，请保存工作并手动退出。")]
+    StillRunning(&'static str),
+    #[error("无法自动重新打开 {0}。")]
+    Launch(&'static str),
 }
 
-fn wait_until_gone(browser: Browser, timeout: Duration) -> Result<Vec<Pid>, String> {
+fn wait_until_gone(browser: Browser, timeout: Duration) -> Result<Vec<Pid>, BrowserError> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(system) = refresh_system() {
@@ -359,53 +341,27 @@ fn wait_until_gone(browser: Browser, timeout: Duration) -> Result<Vec<Pid>, Stri
                 return Ok(remaining);
             }
         } else if Instant::now() >= deadline {
-            return Err("无法读取系统进程列表，无法确认浏览器是否已退出。".to_string());
+            return Err(BrowserError::ProcessList);
         }
         thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// Ask the OS to close a browser and make sure no background processes of that
-/// browser remain to overwrite its bookmarks file.
-///
-/// Only ever runs on explicit user click (the "退出 Chrome / Edge" button). First
-/// sends a normal close (WM_CLOSE on Windows / SIGTERM elsewhere) to main browser
-/// processes, then terminates any lingering background daemons (such as Edge's
-/// `--no-startup-window` startup-boost process). WebView2 and embedded WebView
-/// hosts are never touched.
-pub fn quit_browser(browser: Browser) -> Result<String, String> {
-    let initial = match refresh_system() {
-        Some(system) => collect_browser_pids(&system, browser),
-        None => return Err("无法读取系统进程列表，请重试。".to_string()),
-    };
+/// Explicit graceful shutdown only. Autosave must never call this.
+pub fn quit_browser(browser: Browser) -> Result<String, BrowserError> {
+    let system = refresh_system().ok_or(BrowserError::ProcessList)?;
+    let initial = collect_browser_pids(&system, browser);
     if initial.is_empty() {
         return Ok(format!("{} 当前没有在运行。", browser.label()));
     }
-
-    if let Some(system) = refresh_system() {
-        request_graceful_quit(&system, browser, &initial);
+    request_graceful_quit(&system, browser, &initial);
+    if !wait_until_gone(browser, Duration::from_secs(4))?.is_empty() {
+        return Err(BrowserError::StillRunning(browser.label()));
     }
-    let mut remaining = wait_until_gone(browser, Duration::from_secs(4))?;
-    if !remaining.is_empty() {
-        if let Some(system) = refresh_system() {
-            force_quit(&system, browser, &remaining);
-        }
-        remaining = wait_until_gone(browser, Duration::from_secs(3))?;
-    }
-
-    if remaining.is_empty() {
-        Ok(format!(
-            "{} 已完全退出，现在可以保存书签了。",
-            browser.label()
-        ))
-    } else {
-        Err(format!(
-            "已请求退出 {}，但仍有 {} 个进程未退出（PID {:?}）。请再次点击退出或手动结束后台任务。",
-            browser.label(),
-            remaining.len(),
-            remaining.iter().map(|p| p.as_u32()).collect::<Vec<_>>()
-        ))
-    }
+    Ok(format!(
+        "{} 已完全退出，现在可以保存书签了。",
+        browser.label()
+    ))
 }
 
 /// Capture the executable path of a currently running main browser process so
@@ -432,7 +388,7 @@ pub fn capture_browser_exe(browser: Browser) -> Option<std::path::PathBuf> {
 }
 
 /// Relaunch `browser` in the background so updated bookmarks are immediately visible.
-pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), String> {
+pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), BrowserError> {
     use std::process::{Command, Stdio};
 
     #[cfg(target_os = "macos")]
@@ -473,7 +429,7 @@ pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), S
                 return Ok(());
             }
         }
-        Err(format!("无法自动重新打开 {}。", browser.label()))
+        Err(BrowserError::Launch(browser.label()))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -500,7 +456,7 @@ pub fn launch_browser(browser: Browser, exe_hint: Option<&Path>) -> Result<(), S
                 return Ok(());
             }
         }
-        Err(format!("无法自动重新打开 {}。", browser.label()))
+        Err(BrowserError::Launch(browser.label()))
     }
 }
 

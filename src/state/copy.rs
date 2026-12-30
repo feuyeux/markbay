@@ -19,6 +19,7 @@ pub struct CopyTarget {
 pub struct CopyDialog {
     pub browser_filter: Option<Browser>,
     source: Arc<BookmarksFile>,
+    reviewed: HashMap<String, Arc<BookmarksFile>>,
     pub source_account: String,
     pub targets: Vec<CopyTarget>,
     pub filter: String,
@@ -144,6 +145,7 @@ impl AppState {
             browser_filter,
             source,
             source_account,
+            reviewed: HashMap::new(),
             targets,
             filter: String::new(),
         }));
@@ -289,6 +291,20 @@ impl AppState {
         if names.is_empty() {
             return;
         }
+        dialog.reviewed.clear();
+        for target in &dialog.targets {
+            if target.checked && target.matches(dialog.browser_filter) {
+                if let Some(file) = self
+                    .account_idx(&target.account_id)
+                    .and_then(|i| self.accounts[i].staged.as_ref())
+                    .filter(|file| !ops::semantic_equal(file, dialog.tree()))
+                {
+                    dialog
+                        .reviewed
+                        .insert(target.account_id.clone(), Arc::clone(file));
+                }
+            }
+        }
         let note = dialog.note(self.lang);
         let body = format!("{} →\n{}\n\n{note}", source.label(), names.join("\n"));
         self.modal = Some(Modal::Confirm(ConfirmDialog {
@@ -311,13 +327,25 @@ impl AppState {
             self.modal = None;
             return;
         }
+        let changed = |id: &str, expected: &BookmarksFile| {
+            self.account_idx(id)
+                .and_then(|i| self.accounts[i].staged.as_deref())
+                .is_none_or(|file| !ops::semantic_equal(file, expected))
+        };
+        if changed(&dialog.source_account, dialog.tree())
+            || dialog.reviewed.iter().any(|(id, file)| changed(id, file))
+        {
+            self.modal = None;
+            self.show_toast("书签已变化，请重新选择并确认复制。", ToastKind::Error, None);
+            return;
+        }
         let mut before: Vec<(String, AcctSnap)> = Vec::new();
         let mut touched_indices: Vec<usize> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         for target in dialog
             .targets
             .iter()
-            .filter(|t| t.checked && t.matches(dialog.browser_filter))
+            .filter(|t| dialog.reviewed.contains_key(&t.account_id))
         {
             let Some(i) = self.account_idx(&target.account_id) else {
                 continue;
@@ -347,7 +375,7 @@ impl AppState {
                 }
                 Err(err) => {
                     self.accounts[i].staged = Some(before_snap.file);
-                    failures.push(err);
+                    failures.push(err.to_string());
                 }
             }
         }

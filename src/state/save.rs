@@ -1,5 +1,5 @@
 use super::*;
-use markbay_core::live_bridge::{file_semantic_digest, merge_live_into_file, ScopeSnapshots};
+use markbay_core::live_bridge::{merge_live_into_file, ScopeSnapshots};
 
 impl AppState {
     // -- live sync & backups ---------------------------------------------------
@@ -8,7 +8,7 @@ impl AppState {
         let Some(account) = self.accounts.get_mut(account_idx) else {
             return;
         };
-        let Some(desired) = account.staged.clone() else {
+        let Some(desired) = account.staged.as_ref().map(Arc::clone) else {
             return;
         };
         account.edit_seq = account.edit_seq.wrapping_add(1);
@@ -20,7 +20,7 @@ impl AppState {
             requires_live: account.needs_live_bridge(),
             bookmarks_path: account.loaded.info.bookmarks_path.clone(),
             baseline_sha256: account.loaded.baseline_sha256.clone(),
-            base_file: account.loaded.file.clone(),
+            base_file: account.loaded.file.as_ref().map(Arc::clone),
             desired,
             backup_policy,
         };
@@ -82,7 +82,6 @@ impl AppState {
                 if new_baseline.is_some() {
                     account.loaded.baseline_sha256 = new_baseline;
                 }
-                self.hints_epoch = self.hints_epoch.wrapping_add(1);
                 // Advance the rollback point without replacing a newer edit.
                 if let Some(next) = self
                     .pending_sync
@@ -98,6 +97,19 @@ impl AppState {
                     // Wake the dispatcher even if it already polled the queued edit.
                     self.sync_tick = self.sync_tick.wrapping_add(1);
                 } else {
+                    // Inline rename can outlive the provisional ID assigned
+                    // before chrome.bookmarks.create returned its actual ID.
+                    if account_id == self.current {
+                        if let Some(rename) = self.renaming.as_mut() {
+                            if let Some(node) = ops::find_node(&sent, &rename.id) {
+                                ops::walk_nodes(&arc, |live| {
+                                    if live.guid == node.guid {
+                                        rename.id.clone_from(&live.id);
+                                    }
+                                });
+                            }
+                        }
+                    }
                     account.staged = Some(arc);
                 }
                 if account_id == self.current {
@@ -107,8 +119,9 @@ impl AppState {
             Err(err) => {
                 // A queued full tree also contains the rejected edit. Retrying
                 // after reconnect could bypass a disk conflict.
+                self.invalidate_history(account_id);
                 self.pending_sync.retain(|req| req.account_id != account_id);
-                self.accounts[i].staged = self.accounts[i].loaded.file.clone();
+                self.accounts[i].staged = self.accounts[i].loaded.file.as_ref().map(Arc::clone);
                 if account_id == self.current {
                     self.selection.clear();
                     self.focus = None;
@@ -144,6 +157,7 @@ impl AppState {
         };
         let scope = crate::live::scope_for(&self.accounts[i].loaded);
         let Some(live_roots) = scopes.select(scope) else {
+            self.reject_snapshot(i, "浏览器未提供该账号的书签目录".into());
             return;
         };
         let merged = merge_live_into_file(
@@ -151,20 +165,42 @@ impl AppState {
             self.accounts[i].staged.as_deref(),
             live_roots,
         );
-        if merged.validate().is_err() {
+        if let Err(err) = merged.validate() {
+            self.reject_snapshot(i, err.to_string());
             return;
         }
-        let next_digest = file_semantic_digest(&merged);
-        let cur_digest = self.accounts[i].staged.as_deref().map(file_semantic_digest);
-        if cur_digest.as_deref() == Some(next_digest.as_str()) {
+        self.accounts[i].sync_problem = None;
+        if self.accounts[i]
+            .staged
+            .as_deref()
+            .is_some_and(|f| ops::semantic_equal(f, &merged))
+        {
             return;
         }
+        self.invalidate_history(account_id);
         let arc = Arc::new(merged);
         self.accounts[i].loaded.file = Some(Arc::clone(&arc));
         self.accounts[i].staged = Some(arc);
-        self.hints_epoch = self.hints_epoch.wrapping_add(1);
         if account_id == self.current {
             self.ensure_view_valid();
+        }
+    }
+
+    fn reject_snapshot(&mut self, i: usize, reason: String) {
+        let account = &mut self.accounts[i];
+        let message = format!(
+            "{}：同步暂停，{}。请检查浏览器并重新连接。",
+            account.label(),
+            reason
+        );
+        if account.sync_problem.is_none() {
+            // Request one new snapshot. A persistently invalid tree remains
+            // read-only without turning the UI poll into a retry loop.
+            self.hints_epoch = self.hints_epoch.wrapping_add(1);
+        }
+        if account.sync_problem.as_ref() != Some(&message) {
+            account.sync_problem = Some(message.to_owned());
+            self.show_toast(message, ToastKind::Error, None);
         }
     }
 

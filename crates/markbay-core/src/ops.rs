@@ -313,15 +313,29 @@ pub fn copy_preview(
     batch.stats
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    #[error("目标文件夹不存在：{0}")]
+    MissingFolder(String),
+    #[error("目标账号没有足够的可用书签 ID。")]
+    IdExhausted,
+}
+
 /// Append new nodes in source order. The first occurrence of each URL wins.
 pub fn copy_nodes_to_folder(
     target: &mut BookmarksFile,
     target_folder_id: &str,
     sources: &[BookmarkNode],
-) -> Result<CopyStats, String> {
-    let next_id = max_node_id(target).saturating_add(1).max(1);
+) -> Result<CopyStats, CopyError> {
+    let max = max_node_id(target);
+    if copy_preview(target, target_folder_id, sources).added as u64
+        > crate::codec::MAX_NODE_ID.saturating_sub(max)
+    {
+        return Err(CopyError::IdExhausted);
+    }
+    let next_id = max.saturating_add(1).max(1);
     let folder = find_folder_mut(target, target_folder_id)
-        .ok_or_else(|| format!("目标文件夹不存在：{target_folder_id}"))?;
+        .ok_or_else(|| CopyError::MissingFolder(target_folder_id.to_owned()))?;
     let mut batch = CopyBatch::new(folder, Some(next_id));
     folder
         .children
@@ -379,14 +393,14 @@ impl TreeCopy {
         self,
         target: &mut BookmarksFile,
         source: &BookmarksFile,
-    ) -> Result<TreeChanges, String> {
+    ) -> Result<TreeChanges, CopyError> {
         let changes = self.preview(target, source);
         if changes == TreeChanges::default() {
             return Ok(changes);
         }
         let max = max_node_id(target);
         if changes.added as u64 > crate::codec::MAX_NODE_ID.saturating_sub(max) {
-            return Err("目标账号没有足够的可用书签 ID。".into());
+            return Err(CopyError::IdExhausted);
         }
         let mut batch = CopyBatch {
             seen: None,

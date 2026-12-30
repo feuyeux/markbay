@@ -89,6 +89,10 @@ impl WsWriter {
 }
 
 impl WsReader {
+    pub(crate) fn set_idle_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(Some(timeout))
+    }
+
     /// Read the next complete UTF-8 text message, automatically replying to
     /// control pings and returning `Ok(None)` on clean close or EOF.
     pub fn next_message(&mut self, writer: &WsWriter) -> io::Result<Option<String>> {
@@ -208,6 +212,7 @@ pub fn accept_websocket(
     origin_policy: OriginPolicy,
 ) -> io::Result<(WsReader, WsWriter)> {
     stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
 
     let writer_stream = stream.try_clone()?;
@@ -286,9 +291,7 @@ pub fn accept_websocket(
     write_half.write_all(response.as_bytes())?;
     write_half.flush()?;
 
-    // Clear the short handshake timeout so idle keepalive intervals stay open.
-    reader.get_ref().set_read_timeout(None)?;
-
+    // Keep the handshake deadline through the authenticated hello.
     Ok((
         WsReader { reader },
         WsWriter {

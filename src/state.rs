@@ -130,6 +130,7 @@ pub struct AccountState {
     pub loaded: LoadedAccount,
     pub staged: Option<Arc<BookmarksFile>>,
     pub edit_seq: u64,
+    pub sync_problem: Option<String>,
     // The dispatched revision and tree stay fixed while newer edits coalesce.
     in_flight: Option<(u64, Arc<BookmarksFile>)>,
     pub view: View,
@@ -147,6 +148,7 @@ impl AccountState {
             loaded,
             staged,
             edit_seq: 0,
+            sync_problem: None,
             in_flight: None,
             view: View::All,
             expanded,
@@ -162,7 +164,7 @@ impl AccountState {
     }
 
     pub fn editable(&self) -> bool {
-        !self.loaded.read_only && self.staged.is_some()
+        self.sync_problem.is_none() && !self.loaded.read_only && self.staged.is_some()
     }
 
     pub fn needs_live_bridge(&self) -> bool {
@@ -359,8 +361,7 @@ pub struct AppState {
     pub live_error: Option<String>,
     pub pending_sync: Vec<SyncRequest>,
     pub sync_tick: u64,
-    /// Monotonic counter bumped whenever account baselines/trees change so the
-    /// background bridge poll only recomputes account digests when needed.
+    /// Refresh profile identities and request browser snapshots after each scan.
     pub hints_epoch: u64,
     pub warnings: Vec<String>,
     pub warnings_dismissed: bool,
@@ -586,14 +587,36 @@ impl AppState {
             );
             return;
         }
-        let snapshot = service::load_workspace();
-        let previous_current = self.current.clone();
+        self.reload_snapshot(service::load_workspace());
+    }
+
+    fn reload_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+        let previous_current = std::mem::take(&mut self.current);
         let previous_filter = self.rail_filter;
         let previous_theme = self.theme;
         let previous_density = self.density;
         let previous_lang = self.lang;
         let previous_hide_empty = self.hide_empty_accounts;
         let mut next = Self::from_snapshot(snapshot);
+        // A live acknowledgement can precede Chromium's file flush. Never
+        // replace a connected account with an older disk snapshot on rescan.
+        for account in &mut next.accounts {
+            let Some(old) = self.accounts.iter_mut().find(|a| a.id() == account.id()) else {
+                continue;
+            };
+            if self.live_connected.contains(account.id())
+                || next.live_connected.contains(account.id())
+            {
+                if old.loaded.info.bookmarks_path == account.loaded.info.bookmarks_path {
+                    account.staged = old.staged.take();
+                    account.loaded.file = old.loaded.file.take();
+                    account.loaded.baseline_sha256 = old.loaded.baseline_sha256.take();
+                    account.sync_problem = old.sync_problem.take();
+                } else {
+                    account.sync_problem = Some("书签目录已更改，请重新连接扩展。".into());
+                }
+            }
+        }
         // The UI keeps the last observed ticks across workspace reloads.
         next.sync_tick = self.sync_tick;
         next.hints_epoch = self.hints_epoch.wrapping_add(1);

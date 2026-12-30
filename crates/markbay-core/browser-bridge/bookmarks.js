@@ -65,10 +65,8 @@ function serializeAllScopes(sets) {
 }
 
 function pickScopeKey(sets, preferredScope) {
-  if (preferredScope && sets[preferredScope]) return preferredScope;
-  const keys = Object.keys(sets);
-  if (keys.length === 1) return keys[0];
-  throw new Error("浏览器中存在多个书签目录，但没有与 MarkBay 扫描结果对应的目录。请回到 MarkBay 重新扫描账号后再试。");
+  if ((preferredScope === "local" || preferredScope === "account") && sets[preferredScope]) return preferredScope;
+  throw new Error("浏览器未提供与 MarkBay 扫描结果对应的书签目录。请回到 MarkBay 重新扫描账号后再试。");
 }
 
 function validateDesired(group, desiredRoots) {
@@ -222,7 +220,7 @@ function matchExistingNodes(group, desiredRoots, liveById) {
   return claimed;
 }
 
-async function applyDesiredScope(preferredScope, rawDesiredRoots) {
+async function applyDesiredScope(preferredScope, rawDesiredRoots, expectedRoots) {
   const sets = await readScopes();
   const scopeKey = pickScopeKey(sets, preferredScope);
   const group = sets[scopeKey];
@@ -230,6 +228,10 @@ async function applyDesiredScope(preferredScope, rawDesiredRoots) {
 
   if (semanticEqual(group, rawDesiredRoots)) {
     return { actualScope: scopeKey, scopes: serializeAllScopes(sets) };
+  }
+
+  if (expectedRoots != null && !semanticEqual(group, expectedRoots)) {
+    throw new Error("浏览器书签已更新，请核对最新内容后重试。");
   }
 
   const desiredRoots = cloneDesiredTree(rawDesiredRoots);

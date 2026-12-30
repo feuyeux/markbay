@@ -90,16 +90,19 @@ def test_live_bridge():
             assert (ext / "manifest.json").is_file()
             assert (ext / "bridge.json").is_file()
 
-            context = pw.chromium.launch_persistent_context(
-                str(user_data_dir),
-                channel="chromium",
-                executable_path=os.environ.get("MARKBAY_TEST_CHROMIUM"),
-                headless=True,
-                args=[
-                    f"--disable-extensions-except={ext}",
-                    f"--load-extension={ext}",
-                ],
-            )
+            def launch():
+                return pw.chromium.launch_persistent_context(
+                    str(user_data_dir),
+                    channel="chromium",
+                    executable_path=os.environ.get("MARKBAY_TEST_CHROMIUM"),
+                    headless=True,
+                    args=[
+                        f"--disable-extensions-except={ext}",
+                        f"--load-extension={ext}",
+                    ],
+                )
+
+            context = launch()
             worker = (
                 context.service_workers
                 or [context.wait_for_event("serviceworker", timeout=15000)]
@@ -120,32 +123,8 @@ def test_live_bridge():
             assert "Old link" in str(bar_children(page))
             read_until(lines, "APPLIED")
 
-            deadline = time.monotonic() + 8
-            disk_ok = False
-            while time.monotonic() < deadline:
-                disk = profile_dir / "Bookmarks"
-                if disk.is_file():
-                    roots = json.loads(disk.read_text(encoding="utf-8"))["roots"]
-                    folders = roots["bookmark_bar"]["children"]
-                    if len(folders) == 8 and sum(len(n.get("children", [])) for n in folders) == 134:
-                        disk_ok = True
-                        break
-                time.sleep(0.1)
-            assert disk_ok, "Chrome did not persist the applied tree to Bookmarks"
-
-            children = bar_children(page)
-            titles = [row["title"] for row in children]
-            assert "MarkBay Live" in titles, titles
-            assert "Old link" not in titles, titles
-            live_folder = next(row for row in children if row["title"] == "MarkBay Live")
-            assert live_folder["children"] == ["Live link"], live_folder
-            assert len(children) == 8
-            assert sum(len(row["children"]) for row in children) == 134
-
-            # Wait beyond the extension's self-event suppression, change the
-            # browser tree externally, then let the harness save the app's
-            # current tree again. The app's save must win.
-            time.sleep(1)
+            # Exercise the old 250 ms suppression window before any disk wait.
+            acknowledged = time.monotonic()
             page.evaluate(
                 """async () => {
                   const [root] = await chrome.bookmarks.getTree();
@@ -153,13 +132,48 @@ def test_live_bridge():
                   await chrome.bookmarks.create({parentId: bar.id, title: 'Concurrent edit', url: 'https://concurrent.example/'});
                 }"""
             )
-            read_until(lines, "OVERWROTE")
-            assert not any(row["title"] == "Concurrent edit" for row in bar_children(page))
-            page.close()
-            context.close()
-            context = None
+            print(f"Browser edit after ACK: {(time.monotonic() - acknowledged) * 1000:.1f} ms")
+            read_until(lines, "VERIFIED")
+            deadline = time.monotonic() + 8
+            disk_ok = False
+            while time.monotonic() < deadline:
+                disk = profile_dir / "Bookmarks"
+                if disk.is_file():
+                    roots = json.loads(disk.read_text(encoding="utf-8"))["roots"]
+                    folders = roots["bookmark_bar"]["children"]
+                    if (len(folders) == 9 and folders[0]["name"] == "MarkBay verified"
+                            and folders[-1]["url"] == "https://concurrent.example/"
+                            and sum(len(n.get("children", [])) for n in folders) == 134):
+                        disk_ok = True
+                        break
+                time.sleep(0.1)
+            assert disk_ok, "Chrome did not persist the applied tree to Bookmarks"
+
+            children = bar_children(page)
+            titles = [row["title"] for row in children]
+            assert "MarkBay verified" in titles and "Concurrent edit" in titles, titles
+            assert "Old link" not in titles, titles
+            assert children[0]["children"] == ["Live link"]
+            assert len(children) == 9
+            assert sum(len(row["children"]) for row in children) == 134
             assert browser.wait(timeout=10) == 0
-            print("Verified 134 bookmarks in 8 folders, browser readback, and app-wins overwrite.")
+            context.close()
+            context = launch()
+            worker = (context.service_workers or [
+                context.wait_for_event("serviceworker", timeout=15000)
+            ])[0]
+            page = context.new_page()
+            page.goto(worker.url.replace("background.js", "popup.html"))
+            assert bar_children(page) == children, "reopened profile differs from browser readback"
+            # This disposable profile only has a local tree. An account-scoped
+            # replacement must fail before touching any of the local links.
+            rejected = worker.evaluate("""async () => {
+              try { await applyDesiredScope("account", [[], [], []]); return false; }
+              catch { return true; }
+            }""")
+            assert rejected and bar_children(page) == children
+            print("Verified 134 links in 8 folders plus the immediate browser edit, "
+                  "stale-write rejection, scope protection, disk persistence and restart.")
         finally:
             if context is not None:
                 context.close()

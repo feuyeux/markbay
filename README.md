@@ -2,7 +2,9 @@
 
 **MarkBay is a local-first bookmark manager for Google Chrome and Microsoft Edge** on macOS, Windows, and Linux. Use it to find duplicates, clean up empty folders, and copy an entire bookmark tree between profiles. It runs locally with Rust and Dioxus and requires no MarkBay account.
 
-> **Edits sync automatically.** Profiles with browser sync or an `AccountBookmarks` file require a live bridge connection. For a disconnected local-only profile, MarkBay may close and restart the entire browser to write its bookmark file. Save work in other windows before editing.
+> **Edits sync automatically.** Connect the live bridge before editing an open, cloud-backed or encrypted profile. To edit an offline local profile, fully quit its browser first. MarkBay never closes the browser during autosave.
+
+> **Updating from bridge 1.2 or earlier?** Start the new MarkBay build, then reload the unpacked extension on the extensions page in each profile. Version 1.3 verifies the requested bookmark scope and rejects writes based on outdated browser contents.
 
 ## Features
 
@@ -22,7 +24,7 @@
 - **Does MarkBay upload my bookmarks?** MarkBay processes bookmarks locally. Your browser can sync changes to other devices if Chrome Sync or Edge Sync is enabled.
 - **How do I check live sync?** Open **Cloud sync** and look for the **Live sync** badge next to the target profile. The browser’s cloud sync setting and the connection to MarkBay are separate.
 - **Why did deleted bookmarks come back?** A browser can merge cloud bookmarks back into a file edited on disk. Connect the bridge before making replacements so the browser records deletions through its own API.
-- **Can MarkBay overwrite browser edits?** Yes. A live update applies the entire current tree. Avoid editing the same profile in the browser during sync. Disk saves check for external bookmark changes and stop on conflicts.
+- **Can MarkBay overwrite browser edits?** MarkBay checks the browser tree against the last confirmed version before applying an edit. A live replacement uses several browser API calls, so avoid concurrent edits while it runs. If a conflict occurs, review the refreshed bookmarks before retrying.
 
 ## Run from source
 
@@ -70,9 +72,9 @@ Each run also writes `SHA256SUMS-<platform>-<arch>.txt` next to the artifacts. P
 ## Editing and copying
 
 1. **Pick an account.** MarkBay scans Chrome and Edge profiles, including signed-out profiles. It prefers `AccountBookmarks` over `Bookmarks` and skips missing, unreadable, and read-only accounts.
-2. **Connect the bridge.** MarkBay creates a `MarkBay-Bridge` folder beside the [backups folder](#saving-and-recovery). In the target profile, visit `chrome://extensions` or `edge://extensions`, enable Developer mode, and choose **Load unpacked**. Select that folder and check the profile’s badge in **Cloud sync**. MarkBay can also copy an existing bridge registration to other profiles while their browser is closed.
+2. **Connect the bridge.** MarkBay creates a `MarkBay-Bridge` folder beside the [backups folder](#saving-and-recovery). In the target profile, visit `chrome://extensions` or `edge://extensions`, enable Developer mode, and choose **Load unpacked**. Select that folder and check the profile’s badge in **Cloud sync**. Repeat this step in each profile you choose. MarkBay leaves browser preferences and developer mode unchanged. A connection requires a unique extension instance in the matching profile and the expected bookmark scope. Ambiguous or missing matches stay offline.
 3. **Find and edit links.** Search matches every space-separated term against the title, URL, or folder path in the current account. Duplicate detection ignores URL fragments but keeps query strings. Check anchors before deleting duplicates.
-4. **Copy an account.** Click **Copy all bookmarks** or use **Sync once** to target the other browser. Check the destination accounts and review the list before confirming. Every copy uses the entire source tree, even with a search or selection active. **An empty source clears every selected target.** Undo reverses the batch in one step.
+4. **Copy an account.** Click **Copy all bookmarks** or use **Sync once** to target the other browser. Check the destination accounts and review the list before confirming. Every copy uses the entire source tree, even with a search or selection active. **An empty source clears every confirmed target.** If a reviewed tree changes before confirmation, review the selection again. Undo reverses a batch in one step. A failed save or external change clears undo and redo history for the affected profile.
 
 ## Avatars and cloud sync
 
@@ -85,12 +87,12 @@ Each run also writes `SHA256SUMS-<platform>-<arch>.txt` next to the artifacts. P
 
 Wait for **Syncing…** to finish before quitting or rescanning. If you make more edits to a busy profile, MarkBay combines them into one follow-up save. Other profiles can sync independently.
 
-- **Disk saves** compare SHA-256 hashes and preserve browser metadata when only formatting or metadata changed. Changes to titles, URLs, hierarchy, or order block the write. MarkBay checks the browser process and original bytes again before replacing the file, then verifies the result. Only verified saves can be replayed on reconnect.
+- **Disk saves** compare SHA-256 hashes and preserve browser metadata when only formatting or metadata changed. Changes to titles, URLs, hierarchy, or order block the write. MarkBay checks the browser process and original bytes again before replacing the file, then verifies the result. Existing browser backup files are left intact. If encrypted bookmark files are present, use live sync instead.
 - **Failed saves** return the affected profile to its last confirmed tree and cancel queued changes based on the failed edit. Other successful saves stand. If readback fails, inspect the browser and file before retrying because the write may already have occurred.
-- **Automatic backups** capture the original local file before disk writes. Ordinary live edits share a backup for up to 60 seconds per profile. Full replacements and restores request a fresh backup.
+- **Automatic backups** capture the original local file before disk writes. Ordinary live edits share a backup for up to 60 seconds per profile. Full replacements and restores request a fresh backup. When the browser has not flushed its latest changes, the backup uses the last verified live tree.
 - **Restore** opens from **Backups & Restore**. Select **Restore now** for a snapshot whose original account is loaded and writable. Check the account, path, and timestamp in the confirmation dialog. Confirming immediately queues a full replacement.
 
-Each backup stores the original file plus `manifest.json`, verified on load by path, byte length, and SHA-256. Snapshots contain full URLs and titles—treat them as private data.
+Each backup stores a bookmark snapshot plus `manifest.json`, verified on load by path, byte length, and SHA-256. Snapshots contain full URLs and titles—treat them as private data.
 
 | OS | Default backup directory |
 | --- | --- |
@@ -143,7 +145,7 @@ cargo build --locked -p markbay-core --example live_bridge_harness
 python3 scripts/test_live_bridge.py
 ```
 
-On Windows, use `python` instead of `python3`. To use an existing Chromium build, set `MARKBAY_TEST_CHROMIUM` to its executable path. The test uses a temporary profile.
+On Windows, use `python` instead of `python3`. To use an existing Chromium build, set `MARKBAY_TEST_CHROMIUM` to its executable path. The test uses a temporary profile. It checks an edit immediately after acknowledgement, rejection of a stale update, persistence across a browser restart, and refusal to write to an unavailable scope.
 
 ### Dependency updates
 

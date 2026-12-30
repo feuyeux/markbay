@@ -86,6 +86,9 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
                             span { "{sub}" }
                         }
                     }
+                    if let Some(problem) = &account.sync_problem {
+                        span { class: "sync-live-badge offline", "{problem}" }
+                    }
                     span { class: "sync-state {state_cls}",
                         if info.sync_enabled {
                             {icon("cloud", "xxs")}
@@ -118,7 +121,7 @@ pub(super) fn modal_sync(st: &AppState, mut state: Signal<AppState>) -> Element 
                 {modal_head(state, t.sync_title, t.sync_sub)}
                 div { class: "modal-body",
                     {transfer::cross_browser_button(st, state)}
-                    if st.accounts.iter().any(|a| a.needs_live_bridge() && !st.live_connected.contains(a.id())) {
+                    if st.live_error.is_some() || st.accounts.iter().any(|a| !st.live_connected.contains(a.id())) {
                         {bridge_setup(st)}
                     }
                     div { class: "sync-overview",

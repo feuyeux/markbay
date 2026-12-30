@@ -479,7 +479,13 @@ pub fn App() -> Element {
             };
             if let Some((epoch, live_hints)) = hints_update {
                 last_hints_epoch = epoch;
-                crate::live::refresh_accounts(live_hints);
+                if crate::live::start_error().is_none() {
+                    let result =
+                        spawn_blocking(move || crate::live::refresh_accounts(live_hints)).await;
+                    if let Err(error) = result.map_err(|err| err.to_string()).and_then(|r| r) {
+                        state.write().show_toast(error, ToastKind::Error, None);
+                    }
+                }
             }
             crate::live::poll_idle();
             let connected = crate::live::connected_accounts();

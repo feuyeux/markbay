@@ -26,7 +26,6 @@ fn main() {
         browser: Browser::Chrome,
         profile_dir,
         preferred_scope: BookmarkScope::Local,
-        semantic_digest: None,
     }];
     let (bridge, rx) = LiveBridge::start(&data_dir, hints).expect("start live bridge");
     println!("READY {}", bridge.port());
@@ -35,6 +34,7 @@ fn main() {
     let timeout = Duration::from_secs(45);
     let mut phase = 0u8;
     let mut desired_after = None;
+    let mut concurrent = None;
     loop {
         let event = rx.recv_timeout(timeout).expect("bridge event timeout");
         match (phase, event) {
@@ -47,7 +47,17 @@ fn main() {
                 let roots = scopes
                     .select(BookmarkScope::Local)
                     .expect("local scope after seed");
-                let mut desired = merge_live_into_file(None, None, roots);
+                let base = merge_live_into_file(None, None, roots);
+                if !base
+                    .roots
+                    .bookmark_bar
+                    .children
+                    .iter()
+                    .any(|n| n.name == "Old link")
+                {
+                    continue;
+                }
+                let mut desired = base.clone();
                 desired.roots.bookmark_bar.children = vec![BookmarkNode::folder(
                     "9001",
                     new_guid(),
@@ -88,7 +98,13 @@ fn main() {
                 desired.roots.synced.children.clear();
                 desired.refresh_checksums();
                 bridge
-                    .push_tree("chrome:Test", BookmarkScope::Local, 1, &desired)
+                    .push_checked_tree(
+                        "chrome:Test",
+                        BookmarkScope::Local,
+                        1,
+                        &desired,
+                        Some(&base),
+                    )
                     .expect("send first live apply");
                 phase = 2;
                 desired_after = Some(desired);
@@ -119,31 +135,63 @@ fn main() {
                         continue;
                     }
                 }
-                // The user changed a bookmark in the browser. The app's
-                // current tree is authoritative, so saving it again overwrites
-                // that external change.
+                // A stale desktop baseline must never erase the new browser link.
                 let desired = desired_after.as_ref().expect("desired tree");
+                let actual = merge_live_into_file(None, None, roots);
+                assert!(actual
+                    .roots
+                    .bookmark_bar
+                    .children
+                    .iter()
+                    .any(|n| n.name == "Concurrent edit"));
                 bridge
-                    .push_tree("chrome:Test", BookmarkScope::Local, 2, desired)
-                    .expect("send overwrite live apply");
+                    .push_checked_tree(
+                        "chrome:Test",
+                        BookmarkScope::Local,
+                        2,
+                        desired,
+                        Some(desired),
+                    )
+                    .expect("send stale request");
+                concurrent = Some(actual);
                 phase = 4;
             }
-            (4, BridgeEvent::TreeApplied { result, .. }) => {
-                let roots = result.expect("overwrite apply should succeed");
+            (
+                4,
+                BridgeEvent::TreeApplied {
+                    result,
+                    revision: 2,
+                    ..
+                },
+            ) => {
+                assert!(result.is_err(), "stale request must be rejected");
+                let base = concurrent.as_ref().expect("browser edit");
+                let mut update = base.clone();
+                update.roots.bookmark_bar.children[0].name = "MarkBay verified".into();
+                bridge
+                    .push_checked_tree("chrome:Test", BookmarkScope::Local, 3, &update, Some(base))
+                    .expect("send rebased request");
+                desired_after = Some(update);
+                phase = 5;
+            }
+            (
+                5,
+                BridgeEvent::TreeApplied {
+                    result,
+                    revision: 3,
+                    ..
+                },
+            ) => {
+                let roots = result.expect("rebased apply should succeed");
                 let desired = desired_after.as_ref().expect("desired tree");
-                let live = roots
-                    .select(BookmarkScope::Local)
-                    .expect("local scope after overwrite");
+                let live = roots.select(BookmarkScope::Local).expect("local scope");
                 let merged = merge_live_into_file(None, Some(desired), live);
-                assert!(
-                    semantic_equal(&merged, desired),
-                    "overwrite readback must match the app tree"
-                );
-                println!("OVERWROTE");
-                std::io::stdout().flush().expect("flush overwrote line");
+                assert!(semantic_equal(&merged, desired));
+                println!("VERIFIED");
+                std::io::stdout().flush().expect("flush verified line");
                 break;
             }
-            (1..=4, BridgeEvent::Disconnected { .. }) => {
+            (1..=5, BridgeEvent::Disconnected { .. }) => {
                 panic!("browser disconnected during live-sync test");
             }
             (_, _) => {}

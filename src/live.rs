@@ -14,10 +14,9 @@ use std::time::{Duration, Instant};
 
 use markbay_core::guard;
 use markbay_core::live_bridge::{
-    file_semantic_digest, merge_live_into_file, AccountHint, BookmarkScope, BridgeEvent,
-    LiveBridge, ScopeSnapshots,
+    merge_live_into_file, AccountHint, BookmarkScope, BridgeEvent, LiveBridge, ScopeSnapshots,
 };
-use markbay_core::model::{BookmarksFile, Browser};
+use markbay_core::model::BookmarksFile;
 use markbay_core::service::{self, WorkspaceSnapshot};
 
 use crate::state::{AppState, SyncRequest};
@@ -25,7 +24,7 @@ use crate::state::{AppState, SyncRequest};
 mod disk;
 
 struct Runtime {
-    bridge: LiveBridge,
+    bridge: Arc<LiveBridge>,
     rx: Receiver<BridgeEvent>,
     events: BridgeEvents,
 }
@@ -41,39 +40,7 @@ static START_ERROR: OnceLock<String> = OnceLock::new();
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 static DISK_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_BACKUPS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-static PROFILE_DIRS: OnceLock<Mutex<HashMap<Browser, Vec<std::path::PathBuf>>>> = OnceLock::new();
 const AUTO_BACKUP_COOLDOWN: Duration = Duration::from_secs(60);
-
-fn record_profile_dirs(hints: &[AccountHint]) {
-    let map = PROFILE_DIRS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        guard.clear();
-        for hint in hints {
-            let dirs = guard.entry(hint.browser).or_default();
-            if !dirs.contains(&hint.profile_dir) {
-                dirs.push(hint.profile_dir.clone());
-            }
-        }
-    }
-}
-
-fn profile_dirs_for(browser: Browser) -> Vec<std::path::PathBuf> {
-    PROFILE_DIRS
-        .get()
-        .and_then(|map| map.lock().ok())
-        .and_then(|guard| guard.get(&browser).cloned())
-        .unwrap_or_default()
-}
-
-fn donor_dirs_preferring(browser: Browser) -> Vec<std::path::PathBuf> {
-    let mut donors = profile_dirs_for(browser);
-    for other in Browser::ALL {
-        if other != browser {
-            donors.extend(profile_dirs_for(other));
-        }
-    }
-    donors
-}
 
 fn runtime_cell() -> &'static Mutex<Option<Runtime>> {
     RUNTIME.get_or_init(|| Mutex::new(None))
@@ -92,30 +59,17 @@ pub fn start(snapshot: &WorkspaceSnapshot) -> Result<(), String> {
         return Ok(());
     }
     let hints = hints_from_snapshot(snapshot);
-    record_profile_dirs(&hints);
-    // If a browser is currently closed and MarkBay-Bridge is installed in any
-    // Chrome or Edge profile, silently install it into all profiles of that browser.
-    let running = guard::browser_running();
-    for browser in Browser::ALL {
-        if !running.is_running(browser) {
-            let targets = profile_dirs_for(browser);
-            if !targets.is_empty() {
-                let donors = donor_dirs_preferring(browser);
-                let _ =
-                    markbay_core::live_bridge::propagate_extension_to_profiles(&donors, &targets);
-            }
-        }
-    }
     match LiveBridge::start(&snapshot.data_dir, hints) {
         Ok((bridge, rx)) => {
             *cell = Some(Runtime {
-                bridge,
+                bridge: Arc::new(bridge),
                 rx,
                 events: BridgeEvents::default(),
             });
             Ok(())
         }
         Err(err) => {
+            let err = err.to_string();
             let _ = START_ERROR.set(err.clone());
             Err(err)
         }
@@ -149,18 +103,15 @@ pub fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-pub fn push_tree(
-    account_id: &str,
-    scope: BookmarkScope,
-    revision: u64,
-    file: &BookmarksFile,
-) -> Result<(), String> {
-    let cell = runtime_cell();
-    let cell = cell.lock().map_err(|_| "实时同步服务锁异常".to_string())?;
-    let runtime = cell
-        .as_ref()
-        .ok_or_else(|| "实时同步服务尚未启动，请重启 MarkBay。".to_string())?;
-    runtime.bridge.push_tree(account_id, scope, revision, file)
+// Never hold the runtime mutex across socket writes, directory scans or
+// full-tree serialization. Both the UI poll and the ack dispatcher use it.
+fn active_bridge() -> Result<Arc<LiveBridge>, String> {
+    let cell = runtime_cell()
+        .lock()
+        .map_err(|_| "实时同步服务锁异常".to_owned())?;
+    cell.as_ref()
+        .map(|runtime| Arc::clone(&runtime.bridge))
+        .ok_or_else(|| "实时同步服务尚未启动，请重启 MarkBay。".to_owned())
 }
 
 /// Wait until the extension confirms that `revision` was applied (successfully
@@ -203,22 +154,10 @@ pub fn wait_applied(
     }
 }
 
-/// Update the bridge's account hints (so newly connected profiles bind) and
-/// consume any completion events produced while the UI was rendering.
-pub fn refresh_accounts(hints: Vec<AccountHint>) {
-    record_profile_dirs(&hints);
-    let cell = runtime_cell();
-    let Ok(mut cell) = cell.lock() else {
-        return;
-    };
-    let Some(runtime) = cell.as_mut() else {
-        return;
-    };
-    let events = runtime.bridge.update_accounts(hints);
-    for event in events {
-        record_event(&mut runtime.events, event);
-    }
-    pump(runtime);
+pub fn refresh_accounts(hints: Vec<AccountHint>) -> Result<(), String> {
+    active_bridge()?
+        .update_accounts(hints)
+        .map_err(|err| err.to_string())
 }
 
 pub fn poll_idle() {
@@ -255,15 +194,9 @@ pub enum BackupPolicy {
     Always,
 }
 
-fn maybe_backup_before_live_apply(
-    account_id: &str,
-    bookmarks_path: &Path,
-    data_dir: &Path,
-    backup_policy: BackupPolicy,
-) -> Result<bool, String> {
-    if !bookmarks_path.exists() {
-        return Ok(false);
-    }
+fn maybe_backup_before_live_apply(req: &SyncRequest, data_dir: &Path) -> Result<bool, String> {
+    let account_id = &req.account_id;
+    let backup_policy = req.backup_policy;
     let map = LAST_BACKUPS.get_or_init(|| Mutex::new(HashMap::new()));
     let should_backup = match backup_policy {
         BackupPolicy::Always => true,
@@ -272,7 +205,7 @@ fn maybe_backup_before_live_apply(
             .ok()
             .and_then(|guard| {
                 guard
-                    .get(account_id)
+                    .get(account_id.as_str())
                     .map(|last| last.elapsed() >= AUTO_BACKUP_COOLDOWN)
             })
             .unwrap_or(true),
@@ -280,7 +213,11 @@ fn maybe_backup_before_live_apply(
     if !should_backup {
         return Ok(false);
     }
-    markbay_core::fsutil::backup_bookmarks(bookmarks_path, &data_dir.join("backups"))
+    let base = req
+        .base_file
+        .as_deref()
+        .ok_or("没有已确认的书签基线，请重新扫描。")?;
+    service::backup_live_baseline(&req.bookmarks_path, data_dir, base)
         .map_err(|err| format!("创建同步前备份失败，未写入浏览器：{err}"))?;
     if let Ok(mut guard) = map.lock() {
         guard.insert(account_id.to_string(), Instant::now());
@@ -300,18 +237,11 @@ pub struct BatchApplyOutcome {
     pub result: Result<LiveApplyResult, String>,
 }
 
-/// Apply a batch of `SyncRequest`s cleanly without lock contention or repeated
-/// browser restarts:
-/// - Connected accounts are pipelined through `MarkBay-Bridge` in parallel.
-/// - Cloud-backed accounts need a browser acknowledgement. A verified disk
-///   replacement can still be reverted by Chrome at startup.
-/// - Disconnected local accounts are grouped by browser so each browser is quit once,
-///   all its target profiles are written in one `service::save_targets` pass,
-///   `MarkBay-Bridge` is propagated to all profiles of that browser, and the
-///   browser is relaunched once afterwards.
+/// Only the browser may change an open profile. Disconnected local
+/// profiles use the guarded disk path, which never closes a browser.
 pub fn apply_batch_blocking(data_dir: &Path, requests: Vec<SyncRequest>) -> Vec<BatchApplyOutcome> {
     let mut bridge_reqs: Vec<SyncRequest> = Vec::new();
-    let mut disk_by_browser: HashMap<Browser, Vec<SyncRequest>> = HashMap::new();
+    let mut disk_reqs = Vec::new();
     let mut outcomes = Vec::new();
 
     for req in requests {
@@ -327,41 +257,28 @@ pub fn apply_batch_blocking(data_dir: &Path, requests: Vec<SyncRequest>) -> Vec<
                 ),
             });
         } else {
-            disk_by_browser.entry(req.browser).or_default().push(req);
+            disk_reqs.push(req);
         }
     }
 
     outcomes.extend(apply_bridge_batch(bridge_reqs.iter(), |req| {
-        maybe_backup_before_live_apply(
-            &req.account_id,
-            &req.bookmarks_path,
-            data_dir,
-            req.backup_policy,
-        )
+        maybe_backup_before_live_apply(req, data_dir)
     }));
 
-    if disk_by_browser.is_empty() {
+    if disk_reqs.is_empty() {
         return outcomes;
     }
 
     let disk_lock = DISK_SYNC_LOCK.get_or_init(|| Mutex::new(()));
     let Ok(_disk_guard) = disk_lock.lock() else {
-        for (_, reqs) in disk_by_browser {
-            for req in reqs {
-                outcomes.push(BatchApplyOutcome {
-                    account_id: req.account_id,
-                    edit_seq: req.edit_seq,
-                    result: Err("同步锁异常，请重试。".to_string()),
-                });
-            }
-        }
+        outcomes.extend(disk_reqs.into_iter().map(|req| BatchApplyOutcome {
+            account_id: req.account_id,
+            edit_seq: req.edit_seq,
+            result: Err("同步锁异常，请重试。".to_owned()),
+        }));
         return outcomes;
     };
-
-    for (browser, reqs) in disk_by_browser {
-        outcomes.extend(disk::apply_disk_browser_batch(browser, reqs, data_dir));
-    }
-
+    outcomes.extend(disk::apply_disk_batch(disk_reqs, data_dir));
     outcomes
 }
 
@@ -382,7 +299,15 @@ fn apply_bridge_batch<'a>(
     for req in reqs {
         let revision = next_revision();
         let sent = backup(req).and_then(|backed_up| {
-            push_tree(&req.account_id, req.scope, revision, &req.desired)?;
+            active_bridge()?
+                .push_checked_tree(
+                    &req.account_id,
+                    req.scope,
+                    revision,
+                    &req.desired,
+                    req.base_file.as_deref(),
+                )
+                .map_err(|err| err.to_string())?;
             Ok(backed_up)
         });
         match sent {
@@ -477,12 +402,16 @@ fn hint_for(account: &service::LoadedAccount) -> AccountHint {
         browser: account.info.browser,
         profile_dir: account.info.profile_dir.clone(),
         preferred_scope: scope_for(account),
-        semantic_digest: account.file.as_deref().map(file_semantic_digest),
     }
 }
 
 pub fn hints_from_snapshot(snapshot: &WorkspaceSnapshot) -> Vec<AccountHint> {
-    snapshot.accounts.iter().map(hint_for).collect()
+    snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.file.is_some() && a.error.is_none() && !a.read_only)
+        .map(hint_for)
+        .collect()
 }
 
 pub fn hints_from_state(state: &AppState) -> Vec<AccountHint> {

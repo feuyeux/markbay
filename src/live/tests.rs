@@ -1,4 +1,5 @@
 use super::*;
+use markbay_core::model::Browser;
 
 fn cloud_request() -> SyncRequest {
     use markbay_core::model::BookmarkNode;
@@ -70,4 +71,14 @@ fn successful_ack_supersedes_only_earlier_snapshots_for_its_profile() {
         },
     );
     assert!(events.remote_updates.contains_key("a"));
+}
+
+#[test]
+fn regression_account_write_requires_account_readback() {
+    let req = cloud_request();
+    let scopes = ScopeSnapshots {
+        account: None,
+        local: Some(markbay_core::live_bridge::file_to_live_roots(&req.desired)),
+    };
+    assert!(verify_bridge_readback(&req, &scopes).is_err());
 }

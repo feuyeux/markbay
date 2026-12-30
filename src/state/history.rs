@@ -3,6 +3,17 @@ use super::*;
 impl AppState {
     // -- history ---------------------------------------------------------------
 
+    // Whole-tree snapshots cannot be replayed across a browser change or
+    // a failed optimistic edit. Keep independent members of batch entries.
+    pub(super) fn invalidate_history(&mut self, account_id: &str) {
+        for stack in [&mut self.history, &mut self.future] {
+            stack.retain_mut(|entry| {
+                entry.snapshots.retain(|(id, _)| id != account_id);
+                !entry.snapshots.is_empty()
+            });
+        }
+    }
+
     pub(super) fn snap_at(&self, i: usize) -> Option<AcctSnap> {
         let account = self.accounts.get(i)?;
         Some(AcctSnap {

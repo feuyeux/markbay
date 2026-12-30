@@ -231,6 +231,9 @@ fn save_one(
             None,
         );
     }
+    if let Err(err) = check_disk_store(&target.bookmarks_path) {
+        return failed(target, err.to_string(), None);
+    }
     let current_bytes = match fs::read(&target.bookmarks_path) {
         Ok(bytes) => bytes,
         Err(err) => return failed(target, format!("无法读取当前 Bookmarks 文件：{err}"), None),
@@ -331,6 +334,7 @@ fn save_one(
                 target.browser.label()
             )));
         }
+        check_disk_store(path)?;
         if fs::read(path)? != current_bytes {
             return Err(io::Error::other("保存期间书签文件再次变化"));
         }
@@ -344,44 +348,38 @@ fn save_one(
         );
     }
 
-    let outcome = verify_saved(
+    verify_saved(
         target,
         backup.backup_path,
         encoded.as_bytes(),
         saved_file,
         rebased,
-    );
-    if outcome.ok {
-        // Keep `<file>.bak` in step and delete the OS-encrypted twin
-        // (`EncryptedBookmarks2` / `EncryptedAccountBookmarks2` + `.bak`) so
-        // Chrome's `model_loader.cc` falls back to our updated plaintext file
-        // on startup and rebuilds the encrypted twin from it.
-        if let Some(name) = target.bookmarks_path.file_name().and_then(|n| n.to_str()) {
-            let bak = target.bookmarks_path.with_file_name(format!("{name}.bak"));
-            if let Err(err) = fs::copy(&target.bookmarks_path, &bak) {
-                eprintln!(
-                    "MarkBay: saved bookmarks but could not update {}: {err}",
-                    bak.display()
-                );
-            }
-        }
-        for sibling in encrypted_bookmarks_siblings(&target.bookmarks_path) {
-            if let Err(err) = fs::remove_file(&sibling) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    eprintln!(
-                        "MarkBay: the browser may reload stale bookmarks from {}: {err}",
-                        sibling.display()
-                    );
-                }
-            }
-        }
-    }
-    outcome
+    )
 }
 
-/// Locate any accompanying Chromium encrypted bookmarks files (`Encrypted*2`
-/// and their `.bak` twins) next to `bookmarks_path`.
-pub fn encrypted_bookmarks_siblings(bookmarks_path: &Path) -> Vec<PathBuf> {
+// Browser-owned backups and encrypted stores are never rewritten by MarkBay.
+fn check_disk_store(path: &Path) -> io::Result<()> {
+    for candidate in encrypted_candidates(path) {
+        if candidate.try_exists()? {
+            return Err(io::Error::other("检测到加密书签，请连接实时同步后再保存。"));
+        }
+    }
+    if path.file_name().is_some_and(|name| name == "Bookmarks")
+        && path.with_file_name("AccountBookmarks").try_exists()?
+    {
+        return Err(io::Error::other("账号书签目录已变化，请重新扫描账号。"));
+    }
+    Ok(())
+}
+
+pub fn encrypted_bookmarks_siblings(path: &Path) -> Vec<PathBuf> {
+    encrypted_candidates(path)
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn encrypted_candidates(bookmarks_path: &Path) -> Vec<PathBuf> {
     let Some(parent) = bookmarks_path.parent() else {
         return Vec::new();
     };
@@ -403,11 +401,7 @@ pub fn encrypted_bookmarks_siblings(bookmarks_path: &Path) -> Vec<PathBuf> {
         ],
         _ => return Vec::new(),
     };
-    candidates
-        .iter()
-        .map(|file| parent.join(file))
-        .filter(|path| path.is_file())
-        .collect()
+    candidates.iter().map(|file| parent.join(file)).collect()
 }
 
 #[expect(
@@ -442,6 +436,31 @@ fn verify_saved(
         via_bridge: false,
         error: None,
     }
+}
+
+/// Chrome can defer its disk write beyond an acknowledgement. Preserve raw
+/// bytes where possible, otherwise back up the last confirmed live contents.
+pub fn backup_live_baseline(
+    path: &Path,
+    data_dir: &Path,
+    base: &BookmarksFile,
+) -> io::Result<crate::fsutil::BackupInfo> {
+    let disk = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let snapshot = match disk {
+        Some(text)
+            if BookmarksFile::from_json_str(&text)
+                .is_ok_and(|f| crate::ops::semantic_equal(&f, base)) =>
+        {
+            text
+        }
+        _ => base.encode_pretty().map_err(io::Error::other)?,
+    };
+    let bytes = snapshot.as_bytes();
+    crate::fsutil::backup_bytes(path, &data_dir.join("backups"), bytes, sha256_hex(bytes))
 }
 
 /// List save backups (newest first) for the UI's "备份与恢复" dialog.
@@ -616,6 +635,50 @@ mod tests {
         assert!(crate::ops::semantic_equal(&saved, &source));
         assert_eq!(saved.roots.bookmark_bar.name, "Bar");
         assert_eq!(fs::read(outcome.backup_path.unwrap()).unwrap(), original);
+    }
+
+    #[test]
+    fn live_backup_uses_verified_tree_when_disk_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = test_target(dir.path());
+        let mut updated = (*target.file).clone();
+        updated.roots.bookmark_bar.children.clear();
+        let backup = backup_live_baseline(&target.bookmarks_path, dir.path(), &updated).unwrap();
+        assert!(crate::ops::semantic_equal(
+            &load_backup_snapshot(&backup).unwrap(),
+            &updated
+        ));
+    }
+
+    #[test]
+    fn disk_saves_preserve_browser_backups_and_refuse_encrypted_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = test_target(dir.path());
+        let bak = dir.path().join("Bookmarks.bak");
+        fs::write(&bak, b"prior backup").unwrap();
+        let save = || {
+            save_one(
+                &target,
+                BrowserRunning::default(),
+                &dir.path().join("backups"),
+                BrowserRunning::default,
+            )
+        };
+        assert!(save().ok);
+        assert_eq!(fs::read(&bak).unwrap(), b"prior backup");
+        let original = fs::read(&target.bookmarks_path).unwrap();
+        for name in [
+            "EncryptedBookmarks2",
+            "EncryptedBookmarks.bak",
+            "AccountBookmarks",
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"independent").unwrap();
+            assert!(!save().ok);
+            assert_eq!(fs::read(&target.bookmarks_path).unwrap(), original);
+            assert_eq!(fs::read(&path).unwrap(), b"independent");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

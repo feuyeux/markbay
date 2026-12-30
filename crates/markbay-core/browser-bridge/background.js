@@ -14,7 +14,7 @@ let lastError = null;
 let heartbeatTimer = null;
 let changeDebounceTimer = null;
 let applyingDepth = 0;
-let suppressEventsUntil = 0;
+let lastReportedScopes = null;
 
 async function getInstanceId() {
   const stored = await chrome.storage.local.get(INSTANCE_KEY);
@@ -95,7 +95,9 @@ async function handleServerMessage(raw) {
   if (msg.type === "getTree") {
     try {
       const scopes = serializeAllScopes(await readScopes());
-      sendJson({ type: "treeSnapshot", requestId: msg.requestId ?? 0, scopes });
+      if (sendJson({ type: "treeSnapshot", requestId: msg.requestId ?? 0, scopes })) {
+        lastReportedScopes = JSON.stringify(scopes);
+      }
     } catch (err) {
       sendJson({
         type: "error",
@@ -112,14 +114,16 @@ async function handleServerMessage(raw) {
       const result = await navigator.locks.request("markbay-live-sync", async () => {
         applyingDepth++;
         try {
-          return await applyDesiredScope(msg.scope, msg.roots);
+          return await applyDesiredScope(msg.scope, msg.roots, msg.expectedRoots);
         } finally {
           applyingDepth--;
-          suppressEventsUntil = Date.now() + 250;
+          // Reconcile any browser events that overlapped the write.
+          scheduleRemoteChangePush();
         }
       });
       lastSyncAt = Date.now();
       lastError = null;
+      lastReportedScopes = JSON.stringify(result.scopes);
       sendJson({
         type: "applyResult",
         requestId,
@@ -128,6 +132,8 @@ async function handleServerMessage(raw) {
         scopes: result.scopes,
       });
     } catch (err) {
+      lastReportedScopes = null;
+      scheduleRemoteChangePush();
       const message = String(err?.message ?? err);
       lastError = message;
       sendJson({
@@ -163,11 +169,14 @@ async function ensureConnected() {
       lastError = null;
       sendJson({
         type: "hello",
+        protocol: 2,
         token: cfg.token,
         browser: BROWSER_NAME,
         instanceId,
         scopes,
       });
+      lastReportedScopes = JSON.stringify(scopes);
+      scheduleRemoteChangePush();
       clearHeartbeat();
       heartbeatTimer = setInterval(() => {
         sendJson({ type: "heartbeat" });
@@ -199,7 +208,7 @@ async function ensureConnected() {
 }
 
 function scheduleRemoteChangePush() {
-  if (applyingDepth > 0 || Date.now() < suppressEventsUntil) {
+  if (applyingDepth > 0) {
     return;
   }
   if (changeDebounceTimer !== null) {
@@ -207,15 +216,20 @@ function scheduleRemoteChangePush() {
   }
   changeDebounceTimer = setTimeout(async () => {
     changeDebounceTimer = null;
-    if (applyingDepth > 0 || Date.now() < suppressEventsUntil) return;
+    if (applyingDepth > 0) return;
     await ensureConnected();
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
       const scopes = serializeAllScopes(await readScopes());
-      lastSyncAt = Date.now();
-      sendJson({ type: "treeChanged", scopes });
+      const serialized = JSON.stringify(scopes);
+      if (applyingDepth > 0 || serialized === lastReportedScopes) return;
+      if (sendJson({ type: "treeChanged", scopes })) {
+        lastReportedScopes = serialized;
+        lastSyncAt = Date.now();
+      }
     } catch (err) {
       lastError = String(err?.message ?? err);
+      sendJson({ type: "error", error: lastError });
     }
   }, 180);
 }

@@ -27,8 +27,19 @@ use crate::ws::{accept_websocket, OriginPolicy, WsWriter};
 pub const EXTENSION_ID: &str = "eenhkpfkekiellabomjoecgihjnfheph";
 /// Subdirectory under `data_dir` containing the unpacked live bridge extension.
 pub const BRIDGE_DIR_NAME: &str = "MarkBay-Bridge";
-/// Extension instance -> account bindings, kept across app restarts.
-const BRIDGE_BINDINGS_FILE: &str = "live-bridge-bindings.json";
+const MAX_CONNECTIONS: usize = 64;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BridgeError {
+    #[error("实时同步 I/O 失败：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("实时同步连接表锁异常")]
+    Registry,
+    #[error("该账号当前未连接实时同步扩展。")]
+    Disconnected,
+    #[error("目标书签目录与连接不一致，请重新扫描。")]
+    ScopeMismatch,
+}
 
 const WINDOWS_EPOCH_OFFSET_MICROS: i128 = 11_644_473_600_000_000;
 const MAX_LEVELDB_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -107,24 +118,22 @@ pub struct ScopeSnapshots {
 }
 
 impl ScopeSnapshots {
-    /// Select the root set matching `preferred`, falling back to whichever single
-    /// scope the browser exposes (classic Chrome/Edge profiles only expose one).
+    /// A missing scope must never redirect an operation to another tree.
     pub fn select(&self, preferred: BookmarkScope) -> Option<&[Vec<LiveNode>; 3]> {
         match preferred {
-            BookmarkScope::Account => self.account.as_ref().or(self.local.as_ref()),
-            BookmarkScope::Local => self.local.as_ref().or(self.account.as_ref()),
+            BookmarkScope::Account => self.account.as_ref(),
+            BookmarkScope::Local => self.local.as_ref(),
         }
     }
 }
 
 /// Metadata used by `LiveBridge` to map an incoming extension socket to an account ID.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountHint {
     pub account_id: String,
     pub browser: Browser,
     pub profile_dir: PathBuf,
     pub preferred_scope: BookmarkScope,
-    pub semantic_digest: Option<String>,
 }
 
 /// Events emitted by the background bridge threads to the desktop UI state.
@@ -154,6 +163,10 @@ struct ClientMessage {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    protocol: Option<u32>,
+    #[serde(default, rename = "actualScope")]
+    actual_scope: Option<String>,
+    #[serde(default)]
     token: Option<String>,
     #[serde(default)]
     browser: Option<String>,
@@ -171,20 +184,14 @@ struct ClientMessage {
 
 #[derive(Debug)]
 struct PeerEntry {
-    conn_id: u64,
-    browser: Browser,
-    instance_id: String,
-    account_id: Option<String>,
-    last_scopes: ScopeSnapshots,
+    hint: AccountHint,
     writer: Arc<WsWriter>,
 }
 
 #[derive(Debug, Default)]
 struct BridgeRegistry {
     accounts: Vec<AccountHint>,
-    instance_to_account: HashMap<String, String>,
     peers: HashMap<u64, PeerEntry>,
-    bindings_path: PathBuf,
 }
 
 /// Active loopback WebSocket server managing live browser extension connections.
@@ -201,7 +208,7 @@ impl LiveBridge {
     pub fn start(
         data_dir: &Path,
         accounts: Vec<AccountHint>,
-    ) -> Result<(Self, mpsc::Receiver<BridgeEvent>), String> {
+    ) -> Result<(Self, mpsc::Receiver<BridgeEvent>), BridgeError> {
         Self::start_with_policy(
             data_dir,
             accounts,
@@ -214,48 +221,38 @@ impl LiveBridge {
         data_dir: &Path,
         accounts: Vec<AccountHint>,
         origin_policy: OriginPolicy,
-    ) -> Result<(Self, mpsc::Receiver<BridgeEvent>), String> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|err| format!("无法启动本地实时同步服务：{err}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| format!("无法读取本地实时同步端口：{err}"))?
-            .port();
+    ) -> Result<(Self, mpsc::Receiver<BridgeEvent>), BridgeError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
         let extension_dir = provision_extension_dir(data_dir, port, &token)?;
-        let bindings_path = data_dir.join(BRIDGE_BINDINGS_FILE);
-        let instance_to_account = fs::read(&bindings_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, String>>(&bytes).ok())
-            .unwrap_or_default();
-
         let shutdown = Arc::new(AtomicBool::new(false));
         let registry = Arc::new(Mutex::new(BridgeRegistry {
             accounts,
-            instance_to_account,
             peers: HashMap::new(),
-            bindings_path,
         }));
         let (tx, rx) = mpsc::sync_channel(256);
         let next_conn_id = Arc::new(AtomicU64::new(1));
 
         let shutdown_flag = Arc::clone(&shutdown);
         let reg_clone = Arc::clone(&registry);
-        thread::spawn(move || {
-            accept_loop(
-                listener,
-                origin_policy,
-                token,
-                shutdown_flag,
-                reg_clone,
-                tx,
-                next_conn_id,
-            );
-        });
+        thread::Builder::new()
+            .name("markbay-listener".into())
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    origin_policy,
+                    token,
+                    shutdown_flag,
+                    reg_clone,
+                    tx,
+                    next_conn_id,
+                );
+            })?;
 
         Ok((
             Self {
@@ -276,40 +273,24 @@ impl LiveBridge {
         &self.extension_dir
     }
 
-    /// Refresh known browser profile hints and bind any waiting sockets.
-    pub fn update_accounts(&self, accounts: Vec<AccountHint>) -> Vec<BridgeEvent> {
-        let mut new_events = Vec::new();
-        let Ok(mut reg) = self.registry.lock() else {
-            return new_events;
+    /// Rescan on a blocking worker. Ask existing peers for fresh data.
+    /// A changed directory or scope requires a new verified handshake.
+    pub fn update_accounts(&self, accounts: Vec<AccountHint>) -> Result<(), BridgeError> {
+        let peers = {
+            let mut reg = self.registry.lock().map_err(|_| BridgeError::Registry)?;
+            let changed = reg.accounts != accounts;
+            reg.accounts = accounts;
+            reg.peers
+                .values()
+                .map(|p| (Arc::clone(&p.writer), changed))
+                .collect::<Vec<_>>()
         };
-        reg.accounts = accounts;
-
-        let unbound_ids: Vec<u64> = reg
-            .peers
-            .values()
-            .filter(|p| p.account_id.is_none())
-            .map(|p| p.conn_id)
-            .collect();
-
-        for cid in unbound_ids {
-            let (browser, instance_id, scopes) = match reg.peers.get(&cid) {
-                Some(p) => (p.browser, p.instance_id.clone(), p.last_scopes.clone()),
-                None => continue,
-            };
-            if let Some(acct_id) = resolve_account_locked(&reg, browser, &instance_id, &scopes) {
-                reg.instance_to_account.insert(instance_id, acct_id.clone());
-                if let Some(peer) = reg.peers.get_mut(&cid) {
-                    peer.account_id = Some(acct_id.clone());
-                }
-                new_events.push(BridgeEvent::Connected {
-                    account_id: acct_id,
-                    browser,
-                    scopes,
-                });
+        for (writer, changed) in peers {
+            if changed || writer.send_text(r#"{"type":"getTree"}"#).is_err() {
+                writer.shutdown();
             }
         }
-        persist_bindings(&reg);
-        new_events
+        Ok(())
     }
 
     pub fn connected_accounts(&self) -> HashSet<String> {
@@ -318,50 +299,58 @@ impl LiveBridge {
         };
         reg.peers
             .values()
-            .filter_map(|p| p.account_id.clone())
+            .map(|p| p.hint.account_id.clone())
             .collect()
     }
 
     pub fn is_connected(&self, account_id: &str) -> bool {
-        let Ok(reg) = self.registry.lock() else {
-            return false;
-        };
-        reg.peers
-            .values()
-            .any(|p| p.account_id.as_deref() == Some(account_id))
+        self.registry
+            .lock()
+            .is_ok_and(|reg| reg.peers.values().any(|p| p.hint.account_id == account_id))
     }
 
-    /// Push a desired `BookmarksFile` immediately to a connected browser profile.
     pub fn push_tree(
         &self,
         account_id: &str,
         scope: BookmarkScope,
         revision: u64,
         file: &BookmarksFile,
-    ) -> Result<(), String> {
+    ) -> Result<(), BridgeError> {
+        self.push_checked_tree(account_id, scope, revision, file, None)
+    }
+
+    /// Interactive saves include their baseline to prevent overwriting a
+    /// browser edit that has not yet reached the desktop's event loop.
+    pub fn push_checked_tree(
+        &self,
+        account_id: &str,
+        scope: BookmarkScope,
+        revision: u64,
+        file: &BookmarksFile,
+        base: Option<&BookmarksFile>,
+    ) -> Result<(), BridgeError> {
         let writer = {
-            let reg = self
-                .registry
-                .lock()
-                .map_err(|_| "实时同步连接表锁异常".to_string())?;
-            reg.peers
+            let reg = self.registry.lock().map_err(|_| BridgeError::Registry)?;
+            let peer = reg
+                .peers
                 .values()
-                .filter(|p| p.account_id.as_deref() == Some(account_id))
-                .max_by_key(|p| p.conn_id)
-                .map(|p| Arc::clone(&p.writer))
-        };
-        let Some(writer) = writer else {
-            return Err("该账号当前未连接实时同步扩展。".to_string());
+                .find(|p| p.hint.account_id == account_id)
+                .ok_or(BridgeError::Disconnected)?;
+            if peer.hint.preferred_scope != scope || !reg.accounts.contains(&peer.hint) {
+                return Err(BridgeError::ScopeMismatch);
+            }
+            Arc::clone(&peer.writer)
         };
         let payload = json!({
             "type": "applyTree",
             "requestId": revision,
             "scope": scope.as_str(),
             "roots": file_to_live_roots(file),
+            "expectedRoots": base.map(file_to_live_roots),
         });
         writer
             .send_text(&payload.to_string())
-            .map_err(|err| format!("发送实时同步指令失败：{err}"))
+            .map_err(BridgeError::Io)
     }
 }
 
@@ -388,6 +377,9 @@ fn accept_loop(
     tx: mpsc::SyncSender<BridgeEvent>,
     next_conn_id: Arc<AtomicU64>,
 ) {
+    // Only this loop creates permits. A worker owns one until its exit,
+    // including all early returns during handshake and authentication.
+    let permits = Arc::new(());
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
@@ -395,23 +387,33 @@ fn accept_loop(
         let Ok(stream) = incoming else {
             continue;
         };
+        if Arc::strong_count(&permits) > MAX_CONNECTIONS {
+            continue;
+        }
+        let permit = Arc::clone(&permits);
         let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
         let token = expected_token.clone();
         let reg = Arc::clone(&registry);
         let tx_conn = tx.clone();
         let shutdown_conn = Arc::clone(&shutdown);
 
-        thread::spawn(move || {
-            handle_connection(
-                conn_id,
-                stream,
-                origin_policy,
-                &token,
-                &shutdown_conn,
-                &reg,
-                &tx_conn,
-            );
-        });
+        if let Err(err) = thread::Builder::new()
+            .name("markbay-peer".into())
+            .spawn(move || {
+                let _permit = permit;
+                handle_connection(
+                    conn_id,
+                    stream,
+                    origin_policy,
+                    &token,
+                    &shutdown_conn,
+                    &reg,
+                    &tx_conn,
+                );
+            })
+        {
+            eprintln!("MarkBay: unable to start bridge worker: {err}");
+        }
     }
 }
 
@@ -436,7 +438,7 @@ fn handle_connection(
     let Ok(hello) = serde_json::from_str::<ClientMessage>(&first_raw) else {
         return;
     };
-    if hello.kind != "hello" {
+    if hello.kind != "hello" || hello.protocol != Some(2) {
         return;
     }
     let Some(presented_token) = hello.token.as_deref() else {
@@ -447,47 +449,44 @@ fn handle_connection(
     }
     let browser = match hello.browser.as_deref() {
         Some("Edge") => Browser::Edge,
-        _ => Browser::Chrome,
+        Some("Chrome") => Browser::Chrome,
+        _ => return,
     };
-    let instance_id = hello.instance_id.unwrap_or_default();
-    let scopes = hello.scopes.unwrap_or_default();
-
-    let matched_account = match_with_leveldb_retry(registry, browser, &instance_id, &scopes);
-    if let Ok(mut reg) = registry.lock() {
-        if let Some(acct) = &matched_account {
-            if !instance_id.is_empty() {
-                reg.instance_to_account
-                    .insert(instance_id.clone(), acct.clone());
-            }
+    let (Some(instance), Some(scopes)) = (hello.instance_id, hello.scopes) else {
+        return;
+    };
+    let Ok(accounts) = registry.lock().map(|reg| reg.accounts.clone()) else {
+        return;
+    };
+    // Scan only this extension's own storage, off the registry lock. Never
+    // infer identity from a similar tree, profile count or an old binding.
+    let Some(hint) = resolve_account(&accounts, browser, &instance, &scopes) else {
+        return;
+    };
+    let account_id = &hint.account_id;
+    if reader.set_idle_timeout(Duration::from_secs(65)).is_err() {
+        return;
+    }
+    {
+        let Ok(mut reg) = registry.lock() else { return };
+        if reg.accounts != accounts || reg.peers.values().any(|p| p.hint.account_id == *account_id)
+        {
+            return;
         }
         reg.peers.insert(
             conn_id,
             PeerEntry {
-                conn_id,
-                browser,
-                instance_id,
-                account_id: matched_account.clone(),
-                last_scopes: scopes.clone(),
+                hint: hint.clone(),
                 writer: Arc::clone(&writer),
             },
         );
-        persist_bindings(&reg);
     }
-
-    if let Some(account_id) = &matched_account {
-        if tx
-            .send(BridgeEvent::Connected {
-                account_id: account_id.clone(),
-                browser,
-                scopes,
-            })
-            .is_err()
-        {
-            return;
-        }
-    }
-
-    while !shutdown.load(Ordering::SeqCst) {
+    let connected = tx.send(BridgeEvent::Connected {
+        account_id: account_id.clone(),
+        browser,
+        scopes,
+    });
+    while connected.is_ok() && !shutdown.load(Ordering::SeqCst) {
         let next = match reader.next_message(&writer) {
             Ok(Some(raw)) => raw,
             Ok(None) | Err(_) => break,
@@ -495,11 +494,6 @@ fn handle_connection(
         let Ok(msg) = serde_json::from_str::<ClientMessage>(&next) else {
             continue;
         };
-        let current_account = registry
-            .lock()
-            .ok()
-            .and_then(|reg| reg.peers.get(&conn_id).and_then(|p| p.account_id.clone()));
-
         match msg.kind.as_str() {
             "heartbeat" => {
                 if writer.send_text("{\"type\":\"pong\"}").is_err() {
@@ -507,26 +501,21 @@ fn handle_connection(
                 }
             }
             "applyResult" => {
-                let Some(account_id) = current_account else {
-                    continue;
-                };
                 let revision = msg.request_id.unwrap_or(0);
-                let result = if msg.ok == Some(true) {
-                    let updated = msg.scopes.unwrap_or_default();
-                    if let Ok(mut reg) = registry.lock() {
-                        if let Some(peer) = reg.peers.get_mut(&conn_id) {
-                            peer.last_scopes = updated.clone();
-                        }
-                    }
-                    Ok(updated)
-                } else {
+                let result = if msg.ok != Some(true) {
                     Err(msg
                         .error
                         .unwrap_or_else(|| "浏览器未能完成书签同步。".to_string()))
+                } else if msg.actual_scope.as_deref() != Some(hint.preferred_scope.as_str()) {
+                    Err(BridgeError::ScopeMismatch.to_string())
+                } else {
+                    msg.scopes
+                        .filter(|s| s.select(hint.preferred_scope).is_some())
+                        .ok_or_else(|| BridgeError::ScopeMismatch.to_string())
                 };
                 if tx
                     .send(BridgeEvent::TreeApplied {
-                        account_id,
+                        account_id: account_id.clone(),
                         revision,
                         result,
                     })
@@ -535,47 +524,26 @@ fn handle_connection(
                     break;
                 }
             }
-            "treeChanged" | "treeSnapshot" => {
-                let Some(updated) = msg.scopes else {
-                    continue;
+            "treeChanged" | "treeSnapshot" | "error" => {
+                let event = BridgeEvent::RemoteTreeChanged {
+                    account_id: account_id.clone(),
+                    scopes: msg.scopes.unwrap_or_default(),
                 };
-                if let Ok(mut reg) = registry.lock() {
-                    if let Some(peer) = reg.peers.get_mut(&conn_id) {
-                        peer.last_scopes = updated.clone();
-                    }
-                }
-                if let Some(account_id) = current_account {
-                    if tx
-                        .send(BridgeEvent::RemoteTreeChanged {
-                            account_id,
-                            scopes: updated,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+                if tx.send(event).is_err() {
+                    break;
                 }
             }
             _ => {}
         }
     }
 
-    // Remove peer on disconnect; only emit Disconnected if no newer socket owns the account.
-    let disconnected_account = if let Ok(mut reg) = registry.lock() {
-        let removed = reg.peers.remove(&conn_id).and_then(|p| p.account_id);
-        removed.filter(|acct_id| {
-            !reg.peers
-                .values()
-                .any(|p| p.account_id.as_deref() == Some(acct_id.as_str()))
-        })
-    } else {
-        None
-    };
-
-    if let Some(account_id) = disconnected_account {
-        if let Err(_err) = tx.send(BridgeEvent::Disconnected { account_id }) {
-            // Receiver closed during app shutdown.
-        }
+    if let Ok(mut reg) = registry.lock() {
+        reg.peers.remove(&conn_id);
+    }
+    if let Err(_closed) = tx.send(BridgeEvent::Disconnected {
+        account_id: account_id.clone(),
+    }) {
+        // The UI receiver has shut down.
     }
 }
 
@@ -590,123 +558,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn persist_bindings(reg: &BridgeRegistry) {
-    // Best effort: a failed write must not break an otherwise healthy live
-    // connection. The in-memory binding still works for this app session.
-    let Ok(text) = serde_json::to_string(&reg.instance_to_account) else {
-        return;
-    };
-    let _ = crate::fsutil::atomic_write(&reg.bindings_path, text.as_bytes());
-}
-
-fn match_with_leveldb_retry(
-    registry: &Mutex<BridgeRegistry>,
+fn resolve_account<'a>(
+    accounts: &'a [AccountHint],
     browser: Browser,
     instance_id: &str,
     scopes: &ScopeSnapshots,
-) -> Option<String> {
-    if let Ok(reg) = registry.lock() {
-        if let Some(hit) = resolve_by_instance(&reg, browser, instance_id) {
-            return Some(hit);
-        }
-    }
-    if !instance_id.is_empty() {
-        thread::sleep(Duration::from_millis(55));
-    }
-    let reg = registry.lock().ok()?;
-    resolve_account_locked(&reg, browser, instance_id, scopes)
-}
-
-fn resolve_by_instance(
-    reg: &BridgeRegistry,
-    browser: Browser,
-    instance_id: &str,
-) -> Option<String> {
-    if instance_id.is_empty() {
+) -> Option<&'a AccountHint> {
+    let id = instance_id.strip_prefix("mb-inst-")?;
+    if uuid::Uuid::parse_str(id).ok()?.to_string() != id {
         return None;
     }
-    if let Some(existing) = reg.instance_to_account.get(instance_id) {
-        if reg
-            .accounts
-            .iter()
-            .any(|a| &a.account_id == existing && a.browser == browser)
-        {
-            return Some(existing.clone());
-        }
+    let mut matches = accounts.iter().filter(|a| {
+        a.browser == browser
+            && dir_contains_bytes(
+                &a.profile_dir
+                    .join("Local Extension Settings")
+                    .join(EXTENSION_ID),
+                instance_id.as_bytes(),
+            )
+    });
+    let hint = matches.next()?;
+    if matches.next().is_some() || scopes.select(hint.preferred_scope).is_none() {
+        return None;
     }
-    for hint in reg.accounts.iter().filter(|a| a.browser == browser) {
-        if profile_contains_instance_id(&hint.profile_dir, instance_id) {
-            return Some(hint.account_id.clone());
-        }
-    }
-    None
-}
-
-fn resolve_account_locked(
-    reg: &BridgeRegistry,
-    browser: Browser,
-    instance_id: &str,
-    scopes: &ScopeSnapshots,
-) -> Option<String> {
-    if let Some(by_inst) = resolve_by_instance(reg, browser, instance_id) {
-        return Some(by_inst);
-    }
-
-    let already_bound: HashSet<&str> = reg
-        .peers
-        .values()
-        .filter_map(|p| p.account_id.as_deref())
-        .collect();
-
-    let candidates: Vec<&AccountHint> = reg
-        .accounts
-        .iter()
-        .filter(|a| a.browser == browser && !already_bound.contains(a.account_id.as_str()))
-        .collect();
-
-    // Exact semantic digest match when unique among unbound profiles of this browser.
-    let mut digest_matches: Vec<&str> = Vec::new();
-    for hint in &candidates {
-        let Some(expected) = hint.semantic_digest.as_deref() else {
-            continue;
-        };
-        if let Some(live_roots) = scopes.select(hint.preferred_scope) {
-            if live_roots_semantic_digest(live_roots) == expected {
-                digest_matches.push(&hint.account_id);
-            }
-        }
-    }
-    if digest_matches.len() == 1 {
-        return Some(digest_matches[0].to_string());
-    }
-
-    // Single unbound profile for this browser.
-    if candidates.len() == 1 {
-        return Some(candidates[0].account_id.clone());
-    }
-    None
-}
-
-fn profile_contains_instance_id(profile_dir: &Path, instance_id: &str) -> bool {
-    let needle = instance_id.as_bytes();
-    if needle.is_empty() {
-        return false;
-    }
-    let settings_root = profile_dir.join("Local Extension Settings");
-    let direct_dir = settings_root.join(EXTENSION_ID);
-    if dir_contains_bytes(&direct_dir, needle) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(&settings_root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path != direct_dir && dir_contains_bytes(&path, needle) {
-            return true;
-        }
-    }
-    false
+    Some(hint)
 }
 
 fn dir_contains_bytes(dir: &Path, needle: &[u8]) -> bool {
@@ -763,168 +638,23 @@ pub fn is_extension_installed_in_profile(profile_dir: &Path) -> bool {
     false
 }
 
-/// Clone an already-loaded `MarkBay-Bridge` registration (plus its Chromium
-/// preference MACs and `developer_mode = true`) from any donor profile in
-/// `profile_dirs` into every other profile that does not yet have it enabled.
-///
-/// Must only be called while the owning browser is NOT running. Returns the
-/// number of profiles updated.
-pub fn propagate_extension_to_profiles(donor_dirs: &[PathBuf], target_dirs: &[PathBuf]) -> usize {
-    struct Donor<'a> {
-        dir: &'a Path,
-        file_name: &'static str,
-        ext_val: serde_json::Value,
-        ext_mac: Option<serde_json::Value>,
-        dev_mac: Option<serde_json::Value>,
-    }
-
-    let mut donor: Option<Donor<'_>> = None;
-    for dir in donor_dirs {
-        for file_name in ["Preferences", "Secure Preferences"] {
-            let path = dir.join(file_name);
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let Some(ext_val) = doc
-                .pointer(&format!("/extensions/settings/{EXTENSION_ID}"))
-                .cloned()
-            else {
-                continue;
-            };
-            let ext_mac = doc
-                .pointer(&format!(
-                    "/protection/macs/extensions/settings/{EXTENSION_ID}"
-                ))
-                .cloned();
-            let dev_mac = doc
-                .pointer("/protection/macs/extensions/ui/developer_mode")
-                .cloned();
-            donor = Some(Donor {
-                dir,
-                file_name,
-                ext_val,
-                ext_mac,
-                dev_mac,
-            });
-            break;
-        }
-        if donor.is_some() {
-            break;
-        }
-    }
-
-    let Some(donor) = donor else {
-        return 0;
-    };
-
-    let mut updated = 0usize;
-    for dir in target_dirs {
-        if dir.as_path() == donor.dir {
-            continue;
-        }
-        let path = dir.join(donor.file_name);
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let already_ok = doc
-            .pointer(&format!("/extensions/settings/{EXTENSION_ID}"))
-            .is_some_and(|v| {
-                v.get("disable_reasons")
-                    .and_then(|r| r.as_array())
-                    .is_some_and(Vec::is_empty)
-            })
-            && doc
-                .pointer("/extensions/ui/developer_mode")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-        if already_ok {
-            continue;
-        }
-
-        let Some(root) = doc.as_object_mut() else {
-            continue;
-        };
-        let ext_obj = root.entry("extensions").or_insert_with(|| json!({}));
-        let Some(ext_map) = ext_obj.as_object_mut() else {
-            continue;
-        };
-        if let Some(settings) = ext_map
-            .entry("settings")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-        {
-            settings.insert(EXTENSION_ID.to_string(), donor.ext_val.clone());
-        }
-        if let Some(ui) = ext_map
-            .entry("ui")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-        {
-            ui.insert("developer_mode".to_string(), json!(true));
-        }
-
-        if donor.ext_mac.is_some() || donor.dev_mac.is_some() {
-            if let Some(macs_ext) = root
-                .entry("protection")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .and_then(|p| p.entry("macs").or_insert_with(|| json!({})).as_object_mut())
-                .and_then(|m| {
-                    m.entry("extensions")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                })
-            {
-                if let Some(mac) = &donor.ext_mac {
-                    if let Some(s) = macs_ext
-                        .entry("settings")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                    {
-                        s.insert(EXTENSION_ID.to_string(), mac.clone());
-                    }
-                }
-                if let Some(mac) = &donor.dev_mac {
-                    if let Some(ui) = macs_ext
-                        .entry("ui")
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut()
-                    {
-                        ui.insert("developer_mode".to_string(), mac.clone());
-                    }
-                }
-            }
-        }
-
-        if let Ok(encoded) = serde_json::to_vec(&doc) {
-            if atomic_write(&path, &encoded).is_ok() {
-                updated += 1;
-            }
-        }
-    }
-    updated
-}
-
 /// Write the unpacked live bridge extension and `bridge.json` to `<data_dir>/MarkBay-Bridge`.
-pub fn provision_extension_dir(data_dir: &Path, port: u16, token: &str) -> Result<PathBuf, String> {
+pub fn provision_extension_dir(
+    data_dir: &Path,
+    port: u16,
+    token: &str,
+) -> Result<PathBuf, BridgeError> {
     let dir = data_dir.join(BRIDGE_DIR_NAME);
     write_extension_bundle(&dir, port, token)?;
     Ok(dir)
 }
 
-fn write_extension_bundle(dir: &Path, port: u16, token: &str) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+fn write_extension_bundle(dir: &Path, port: u16, token: &str) -> Result<(), BridgeError> {
+    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|err| err.to_string())?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     for &(name, contents) in EXTENSION_ASSETS {
         let target = dir.join(name);
@@ -932,7 +662,7 @@ fn write_extension_bundle(dir: &Path, port: u16, token: &str) -> Result<(), Stri
             .ok()
             .is_some_and(|existing| existing == contents);
         if !unchanged {
-            atomic_write(&target, contents).map_err(|err| err.to_string())?;
+            atomic_write(&target, contents)?;
         }
     }
     let bridge_cfg = json!({
@@ -940,8 +670,7 @@ fn write_extension_bundle(dir: &Path, port: u16, token: &str) -> Result<(), Stri
         "token": token,
         "extensionId": EXTENSION_ID,
     });
-    atomic_write(&dir.join("bridge.json"), bridge_cfg.to_string().as_bytes())
-        .map_err(|err| err.to_string())?;
+    atomic_write(&dir.join("bridge.json"), bridge_cfg.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -1328,7 +1057,11 @@ mod tests {
         let p1_ldb = p1.join("Local Extension Settings").join(EXTENSION_ID);
         fs::create_dir_all(&p0).unwrap();
         fs::create_dir_all(&p1_ldb).unwrap();
-        fs::write(p1_ldb.join("000003.log"), b"prefix mb-inst-prof1 suffix").unwrap();
+        fs::write(
+            p1_ldb.join("000003.log"),
+            b"prefix mb-inst-12345678-1234-4234-8234-123456789012 suffix",
+        )
+        .unwrap();
 
         let hints = vec![
             AccountHint {
@@ -1336,14 +1069,12 @@ mod tests {
                 browser: Browser::Chrome,
                 profile_dir: p0,
                 preferred_scope: BookmarkScope::Local,
-                semantic_digest: None,
             },
             AccountHint {
                 account_id: "chrome:Profile 1".into(),
                 browser: Browser::Chrome,
                 profile_dir: p1.clone(),
                 preferred_scope: BookmarkScope::Account,
-                semantic_digest: None,
             },
         ];
         assert!(is_extension_installed_in_profile(&p1));
@@ -1373,9 +1104,10 @@ mod tests {
 
         let hello = json!({
             "type": "hello",
+            "protocol": 2,
             "token": token,
             "browser": "Chrome",
-            "instanceId": "mb-inst-prof1",
+            "instanceId": "mb-inst-12345678-1234-4234-8234-123456789012",
             "scopes": {
                 "account": [[{ "id": "10", "title": "Rust", "url": "https://www.rust-lang.org/" }], [], []]
             }
@@ -1413,6 +1145,7 @@ mod tests {
             "type": "applyResult",
             "requestId": 7,
             "ok": true,
+            "actualScope": "account",
             "scopes": {
                 "account": [[{ "id": "10", "title": "Rust 语言", "url": "https://www.rust-lang.org/" }], [], []]
             }
@@ -1442,60 +1175,62 @@ mod tests {
     }
 
     #[test]
-    fn propagate_extension_clones_registration_and_is_idempotent() {
+    fn duplicate_instance_in_copied_profiles_is_ambiguous() {
         let tmp = tempfile::tempdir().unwrap();
-        let donor = tmp.path().join("Default");
-        let target = tmp.path().join("Profile 1");
-        fs::create_dir_all(&donor).unwrap();
-        fs::create_dir_all(&target).unwrap();
-
-        let donor_doc = json!({
-            "extensions": {
-                "settings": {
-                    EXTENSION_ID: {
-                        "path": "/tmp/MarkBay-Bridge",
-                        "disable_reasons": []
-                    }
-                },
-                "ui": { "developer_mode": true }
-            },
-            "protection": {
-                "macs": {
-                    "extensions": {
-                        "settings": { EXTENSION_ID: "EXT_MAC" },
-                        "ui": { "developer_mode": "DEV_MAC" }
-                    }
-                }
+        let id = "mb-inst-12345678-1234-4234-8234-123456789012";
+        let hints = ["Default", "Profile 1"].map(|name| {
+            let profile_dir = tmp.path().join(name);
+            let dir = profile_dir
+                .join("Local Extension Settings")
+                .join(EXTENSION_ID);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("000001.log"), id).unwrap();
+            AccountHint {
+                account_id: name.into(),
+                browser: Browser::Chrome,
+                profile_dir,
+                preferred_scope: BookmarkScope::Local,
             }
         });
-        fs::write(donor.join("Preferences"), donor_doc.to_string()).unwrap();
-        fs::write(target.join("Preferences"), json!({}).to_string()).unwrap();
+        let scopes = ScopeSnapshots {
+            local: Some(Default::default()),
+            account: None,
+        };
+        assert!(resolve_account(&hints, Browser::Chrome, id, &scopes).is_none());
+        assert!(resolve_account(&hints[..1], Browser::Chrome, id, &scopes).is_some());
+    }
 
-        let donors = vec![donor.clone()];
-        let targets = vec![donor, target.clone()];
-        assert_eq!(propagate_extension_to_profiles(&donors, &targets), 1);
-        // Second call is a no-op because target is already enabled with developer_mode.
-        assert_eq!(propagate_extension_to_profiles(&donors, &targets), 0);
-
-        let written: serde_json::Value =
-            serde_json::from_slice(&fs::read(target.join("Preferences")).unwrap()).unwrap();
+    #[test]
+    fn regression_unknown_instance_with_different_tree_stays_unbound() {
+        let profile = tempfile::tempdir().unwrap();
+        let registry = BridgeRegistry {
+            accounts: vec![AccountHint {
+                browser: Browser::Chrome,
+                profile_dir: profile.path().to_path_buf(),
+                account_id: "chrome:Default".to_string(),
+                preferred_scope: BookmarkScope::Local,
+            }],
+            ..Default::default()
+        };
+        let mut different = default_empty_file();
+        different.roots.other.children.push(BookmarkNode::link(
+            "13",
+            new_guid(),
+            "Browser B",
+            "https://b.example/",
+        ));
+        let scopes = ScopeSnapshots {
+            local: Some(file_to_live_roots(&different)),
+            account: None,
+        };
         assert_eq!(
-            written.pointer(&format!("/extensions/settings/{EXTENSION_ID}/path")),
-            Some(&json!("/tmp/MarkBay-Bridge"))
-        );
-        assert_eq!(
-            written.pointer("/extensions/ui/developer_mode"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            written.pointer(&format!(
-                "/protection/macs/extensions/settings/{EXTENSION_ID}"
-            )),
-            Some(&json!("EXT_MAC"))
-        );
-        assert_eq!(
-            written.pointer("/protection/macs/extensions/ui/developer_mode"),
-            Some(&json!("DEV_MAC"))
+            resolve_account(
+                &registry.accounts,
+                Browser::Chrome,
+                "mb-inst-75467890-1234-4234-8234-123456789012",
+                &scopes
+            ),
+            None
         );
     }
 }

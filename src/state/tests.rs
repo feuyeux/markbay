@@ -782,3 +782,178 @@ fn from_snapshot_ignores_problematic_accounts() {
     assert_eq!(state.accounts[0].id(), "chrome:Default");
     assert_eq!(state.current, "chrome:Default");
 }
+
+fn with_extra_link(file: &BookmarksFile) -> ScopeSnapshots {
+    let mut remote = file.clone();
+    remote.roots.other.children.push(node(
+        "99",
+        "Remote link",
+        "url",
+        Some("https://extra.example/"),
+        vec![],
+    ));
+    ScopeSnapshots {
+        account: None,
+        local: Some(markbay_core::live_bridge::file_to_live_roots(&remote)),
+    }
+}
+
+#[test]
+fn regression_undo_preserves_external_addition() {
+    let mut state = state_with_accounts();
+    state.delete_ids(&["6".into()]);
+    let req = state.take_pending_sync();
+    acknowledge(&mut state, req);
+    let remote = with_extra_link(state.accounts[0].staged.as_ref().unwrap());
+    state.apply_remote_snapshot("chrome:Default", &remote);
+    assert!(ops::find_node(state.accounts[0].staged.as_ref().unwrap(), "99").is_some());
+    state.undo();
+    assert!(
+        state
+            .take_pending_sync()
+            .iter()
+            .all(|req| ops::find_node(&req.desired, "99").is_some()),
+        "Undo queued deletion of browser link 99"
+    );
+}
+
+#[test]
+fn regression_undo_after_rollback() {
+    let mut state = state_with_accounts();
+    state.delete_ids(&["6".into()]);
+    let req = state.take_pending_sync().pop().unwrap();
+    state.delete_ids(&["3".into()]);
+    state.finish_live_sync(&req.account_id, req.edit_seq, Err("save rejected".into()));
+    assert_eq!(state.accounts[0].link_count(), 4);
+    state.undo();
+    assert_eq!(
+        state.accounts[0].link_count(),
+        4,
+        "undo re-applied rejected delete"
+    );
+}
+
+#[test]
+fn regression_copy_only_to_reviewed_targets() {
+    let mut state = state_with_accounts();
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.open_account_copy();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    let Some(Modal::Confirm(review)) = &state.modal else {
+        panic!()
+    };
+    assert!(review.body.contains("edge:Default@example.test"));
+    assert!(!review.body.contains("chrome:Profile 1@example.test"));
+    // The initially identical target changes while confirmation is open.
+    let remote = with_extra_link(&sample_file());
+    state.apply_remote_snapshot("chrome:Profile 1", &remote);
+    assert_eq!(state.accounts[1].link_count(), 5);
+    state.confirm_action();
+    let targets: Vec<_> = state
+        .take_pending_sync()
+        .into_iter()
+        .map(|r| r.account_id)
+        .collect();
+    assert!(
+        !targets.contains(&"chrome:Profile 1".to_string()),
+        "unreviewed overwrite: {targets:?}"
+    );
+}
+
+#[test]
+fn regression_new_folder_can_be_renamed_after_ack() {
+    let mut state = state_with_accounts();
+    state.create_new_folder_in("1");
+    let req = state.take_pending_sync().pop().unwrap();
+    // The browser may assign a different ID when it creates the folder.
+    let mut readback = (*req.desired).clone();
+    readback.roots.bookmark_bar.children.last_mut().unwrap().id = "42".into();
+    state.finish_live_sync(&req.account_id, req.edit_seq, Ok((readback, None)));
+    state.set_rename_value("New name".into());
+    state.commit_rename();
+    assert_eq!(
+        ops::find_node(state.accounts[0].staged.as_ref().unwrap(), "42")
+            .unwrap()
+            .name,
+        "New name"
+    );
+}
+
+#[test]
+fn rescan_preserves_live_ack_until_browser_flushes() {
+    let mut state = state_with_accounts();
+    let snapshot = WorkspaceSnapshot {
+        accounts: state.accounts.iter().map(|a| a.loaded.clone()).collect(),
+        running: Default::default(),
+        data_dir: "C:/fixture/data".into(),
+        warnings: Vec::new(),
+    };
+    state.delete_ids(&["6".into()]);
+    let requests = state.take_pending_sync();
+    acknowledge(&mut state, requests);
+    state.reload_snapshot(snapshot);
+    assert_eq!(state.accounts[0].link_count(), 3);
+    assert!(ops::find_node(state.accounts[0].loaded.file.as_ref().unwrap(), "6").is_none());
+}
+
+#[test]
+fn invalid_snapshot_blocks_only_affected_account_until_valid_readback() {
+    let mut state = state_with_accounts();
+    let mut invalid = with_extra_link(&sample_file());
+    invalid.local.as_mut().unwrap()[1].last_mut().unwrap().url = Some("bad".into());
+    state.apply_remote_snapshot("chrome:Default", &invalid);
+    assert!(!state.accounts[0].editable());
+    assert!(state.accounts[1].editable());
+    state.delete_ids(&["6".into()]);
+    assert!(state.take_pending_sync().is_empty());
+    state.apply_remote_snapshot("chrome:Default", &with_extra_link(&sample_file()));
+    assert!(state.accounts[0].editable());
+    assert_eq!(state.accounts[0].link_count(), 5);
+}
+
+#[test]
+fn reviewed_target_change_requires_a_new_confirmation() {
+    let mut state = state_with_accounts();
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .other
+        .children
+        .clear();
+    state.open_account_copy();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    assert!(matches!(state.modal, Some(Modal::Confirm(_))));
+    state.apply_remote_snapshot("edge:Default", &with_extra_link(&sample_file()));
+    state.confirm_action();
+    assert!(!state.is_syncing());
+    assert_eq!(state.accounts[2].link_count(), 5);
+}
+
+#[test]
+fn history_invalidation_keeps_other_batch_members() {
+    let mut state = state_with_accounts();
+    for account in &mut state.accounts[1..] {
+        account.draft_mut().unwrap().roots.other.children.clear();
+    }
+    state.open_account_copy();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    state.confirm_action();
+    let requests = state.take_pending_sync();
+    acknowledge(&mut state, requests);
+    state.apply_remote_snapshot("edge:Default", &with_extra_link(&sample_file()));
+    state.undo();
+    let undo = state.take_pending_sync();
+    assert_eq!(undo.len(), 1);
+    assert_eq!(undo[0].account_id, "chrome:Profile 1");
+    assert_eq!(state.accounts[2].link_count(), 5);
+}
