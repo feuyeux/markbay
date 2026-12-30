@@ -199,8 +199,7 @@ impl AppState {
         if moved == 0 {
             return false;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        self.record_edit(i, before);
         for id in target_path {
             self.accounts[i].expanded.insert(id);
         }
@@ -240,49 +239,42 @@ impl AppState {
             return false;
         };
 
-        let mut moved_count = 0usize;
-        let mut changed = false;
-        let mut focus_id: Option<String> = None;
-
-        if let Some(file) = self.accounts[i].draft_mut() {
-            if let Some(folder) = ops::find_folder_mut(file, &folder_id) {
-                let original_ids: Vec<String> =
-                    folder.children.iter().map(|c| c.id.clone()).collect();
-                let mut extracted: Vec<BookmarkNode> = Vec::new();
-                let mut remaining: Vec<BookmarkNode> = Vec::with_capacity(folder.children.len());
-                for child in folder.children.drain(..) {
-                    if id_set.contains(child.id.as_str()) {
-                        extracted.push(child);
-                    } else {
-                        remaining.push(child);
-                    }
-                }
-                if extracted.is_empty() {
-                    folder.children = remaining;
-                    return false;
-                }
-                let Some(pos) = remaining.iter().position(|c| c.id == target_id) else {
-                    remaining.extend(extracted);
-                    folder.children = remaining;
-                    return false;
-                };
-                let insert_at = if after_target { pos + 1 } else { pos };
-                moved_count = extracted.len();
-                focus_id = extracted.first().map(|n| n.id.clone());
-                remaining.splice(insert_at..insert_at, extracted);
-                let next_ids: Vec<String> = remaining.iter().map(|c| c.id.clone()).collect();
-                changed = next_ids != original_ids;
-                folder.children = remaining;
-                if changed {
-                    folder.date_modified = Some(ops::now_chromium_micros());
-                }
-            }
-        }
-        if !changed || moved_count == 0 {
+        let Some(original) = ops::find_folder(&before, &folder_id) else {
+            return false;
+        };
+        let mut remaining = original
+            .children
+            .iter()
+            .filter(|child| !id_set.contains(child.id.as_str()));
+        let Some(pos) = remaining.position(|child| child.id == target_id) else {
+            return false;
+        };
+        let insert_at = pos + usize::from(after_target);
+        let Some(folder) = self.accounts[i]
+            .draft_mut()
+            .and_then(|file| ops::find_folder_mut(file, &folder_id))
+        else {
+            return false;
+        };
+        let (extracted, mut remaining): (Vec<_>, Vec<_>) = folder
+            .children
+            .drain(..)
+            .partition(|child| id_set.contains(child.id.as_str()));
+        let moved_count = extracted.len();
+        let focus_id = extracted.first().map(|n| n.id.clone());
+        remaining.splice(insert_at..insert_at, extracted);
+        folder.children = remaining;
+        if folder
+            .children
+            .iter()
+            .map(|n| &n.id)
+            .eq(original.children.iter().map(|n| &n.id))
+        {
+            self.accounts[i].staged = Some(before);
             return false;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        folder.date_modified = Some(ops::now_chromium_micros());
+        self.record_edit(i, before);
         self.drag = None;
         self.menu = None;
         if let (Some(fid), Some(rows)) = (focus_id, self.visible_rows()) {
@@ -341,8 +333,7 @@ impl AppState {
                 }
             }
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        self.record_edit(i, before);
         self.focus = Some(next_idx);
         self.last_click = Some(next_idx);
         self.selection.clear();
@@ -382,7 +373,11 @@ impl AppState {
         }
         self.menu = None;
         self.renaming = None;
-        self.drag = Some(DragState { ids, hover: None });
+        self.drag = Some(DragState {
+            ids,
+            hover: None,
+            hover_account: None,
+        });
     }
 
     pub fn drag_over_pos(&mut self, target_id: &str, pos: DropPosition) -> bool {
@@ -400,6 +395,7 @@ impl AppState {
         };
         if valid {
             if let Some(d) = self.drag.as_mut() {
+                d.hover_account = None;
                 let next = (target_id.to_string(), pos);
                 if d.hover.as_ref() != Some(&next) {
                     d.hover = Some(next);
@@ -419,6 +415,46 @@ impl AppState {
                 d.hover = None;
             }
         }
+    }
+
+    /// Highlight another account in the left rail as a cross-account copy drop target.
+    pub fn drag_over_account(&mut self, target_account_id: &str) -> bool {
+        if self.drag.is_none() || target_account_id == self.current {
+            return false;
+        }
+        let valid = self
+            .accounts
+            .iter()
+            .any(|a| a.id() == target_account_id && a.editable());
+        if valid {
+            if let Some(d) = self.drag.as_mut() {
+                d.hover = None;
+                if d.hover_account.as_deref() != Some(target_account_id) {
+                    d.hover_account = Some(target_account_id.to_owned());
+                }
+            }
+        }
+        valid
+    }
+
+    pub fn drag_leave_account(&mut self, target_account_id: &str) {
+        if let Some(d) = self.drag.as_mut() {
+            if d.hover_account.as_deref() == Some(target_account_id) {
+                d.hover_account = None;
+            }
+        }
+    }
+
+    /// Drop dragged bookmarks/folders directly onto another account in the left rail
+    /// to safely append them into its Bookmark Bar (skipping duplicate URLs).
+    pub fn drop_on_account(&mut self, target_account_id: &str) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if target_account_id == self.current || drag.ids.is_empty() {
+            return false;
+        }
+        self.quick_copy_ids_to_account(&drag.ids, target_account_id)
     }
 
     pub fn drop_on(&mut self, target_id: &str, fallback_pos: DropPosition) -> bool {

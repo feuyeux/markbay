@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,11 +18,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::bridge_setup::{
+    percent_encode, probe_profile_bridge, query_param, render_setup_page, reveal_extension_folder,
+    ProfileBridgeProbe, ProfileExtensionState, SetupPageModel,
+};
 use crate::codec::MAX_NODE_ID;
 use crate::fsutil::{atomic_write, sha256_hex};
 use crate::model::{BookmarkNode, BookmarkRoots, BookmarksFile, Browser, NodeKind};
 use crate::ops::{new_guid, now_chromium_micros};
-use crate::ws::{accept_websocket, OriginPolicy, WsWriter};
+use crate::ws::{
+    complete_websocket_handshake, read_http_request, IncomingRequest, OriginPolicy, WsWriter,
+};
 
 /// Deterministic Chromium Extension ID derived from `manifest.json`'s RSA SPKI public key.
 pub const EXTENSION_ID: &str = "eenhkpfkekiellabomjoecgihjnfheph";
@@ -37,6 +44,8 @@ pub enum BridgeError {
     Registry,
     #[error("该账号当前未连接实时同步扩展。")]
     Disconnected,
+    #[error("实时同步插件版本过旧，请在浏览器扩展页重载插件。")]
+    Outdated,
     #[error("目标书签目录与连接不一致，请重新扫描。")]
     ScopeMismatch,
 }
@@ -172,6 +181,8 @@ struct ClientMessage {
     browser: Option<String>,
     #[serde(default, rename = "instanceId")]
     instance_id: Option<String>,
+    #[serde(default, rename = "bundleHash")]
+    bundle_hash: Option<String>,
     #[serde(default, rename = "requestId")]
     request_id: Option<u64>,
     #[serde(default)]
@@ -186,6 +197,7 @@ struct ClientMessage {
 struct PeerEntry {
     hint: AccountHint,
     writer: Arc<WsWriter>,
+    outdated: bool,
 }
 
 #[derive(Debug, Default)]
@@ -198,9 +210,19 @@ struct BridgeRegistry {
 #[derive(Debug)]
 pub struct LiveBridge {
     port: u16,
+    setup_token: String,
     extension_dir: PathBuf,
     shutdown: Arc<AtomicBool>,
     registry: Arc<Mutex<BridgeRegistry>>,
+}
+
+struct ServerContext {
+    port: u16,
+    origin_policy: OriginPolicy,
+    ws_token: String,
+    setup_token: String,
+    extension_dir: PathBuf,
+    bundle_hash: String,
 }
 
 impl LiveBridge {
@@ -224,12 +246,18 @@ impl LiveBridge {
     ) -> Result<(Self, mpsc::Receiver<BridgeEvent>), BridgeError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let token = format!(
+        let ws_token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let extension_dir = provision_extension_dir(data_dir, port, &token)?;
+        let setup_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let extension_dir = provision_extension_dir(data_dir, port, &ws_token)?;
+        let bundle_hash = extension_bundle_hash();
         let shutdown = Arc::new(AtomicBool::new(false));
         let registry = Arc::new(Mutex::new(BridgeRegistry {
             accounts,
@@ -238,25 +266,26 @@ impl LiveBridge {
         let (tx, rx) = mpsc::sync_channel(256);
         let next_conn_id = Arc::new(AtomicU64::new(1));
 
+        let ctx = Arc::new(ServerContext {
+            port,
+            origin_policy,
+            ws_token,
+            setup_token: setup_token.clone(),
+            extension_dir: extension_dir.clone(),
+            bundle_hash,
+        });
         let shutdown_flag = Arc::clone(&shutdown);
         let reg_clone = Arc::clone(&registry);
         thread::Builder::new()
             .name("markbay-listener".into())
             .spawn(move || {
-                accept_loop(
-                    listener,
-                    origin_policy,
-                    token,
-                    shutdown_flag,
-                    reg_clone,
-                    tx,
-                    next_conn_id,
-                );
+                accept_loop(listener, ctx, shutdown_flag, reg_clone, tx, next_conn_id);
             })?;
 
         Ok((
             Self {
                 port,
+                setup_token,
                 extension_dir,
                 shutdown,
                 registry,
@@ -273,6 +302,19 @@ impl LiveBridge {
         &self.extension_dir
     }
 
+    /// Loopback URL for the guided setup helper page opened inside a target browser profile.
+    /// Uses a dedicated setup token that is strictly separate from the WebSocket auth token.
+    pub fn setup_url(&self, account_id: &str, label: &str, lang: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/setup?t={}&a={}&n={}&lang={}",
+            self.port,
+            percent_encode(&self.setup_token),
+            percent_encode(account_id),
+            percent_encode(label),
+            percent_encode(lang),
+        )
+    }
+
     /// Rescan on a blocking worker. Ask existing peers for fresh data.
     /// A changed directory or scope requires a new verified handshake.
     pub fn update_accounts(&self, accounts: Vec<AccountHint>) -> Result<(), BridgeError> {
@@ -282,6 +324,7 @@ impl LiveBridge {
             reg.accounts = accounts;
             reg.peers
                 .values()
+                .filter(|p| changed || !p.outdated)
                 .map(|p| (Arc::clone(&p.writer), changed))
                 .collect::<Vec<_>>()
         };
@@ -299,14 +342,28 @@ impl LiveBridge {
         };
         reg.peers
             .values()
+            .filter(|p| !p.outdated)
+            .map(|p| p.hint.account_id.clone())
+            .collect()
+    }
+
+    pub fn outdated_accounts(&self) -> HashSet<String> {
+        let Ok(reg) = self.registry.lock() else {
+            return HashSet::new();
+        };
+        reg.peers
+            .values()
+            .filter(|p| p.outdated)
             .map(|p| p.hint.account_id.clone())
             .collect()
     }
 
     pub fn is_connected(&self, account_id: &str) -> bool {
-        self.registry
-            .lock()
-            .is_ok_and(|reg| reg.peers.values().any(|p| p.hint.account_id == account_id))
+        self.registry.lock().is_ok_and(|reg| {
+            reg.peers
+                .values()
+                .any(|p| p.hint.account_id == account_id && !p.outdated)
+        })
     }
 
     pub fn push_tree(
@@ -336,6 +393,9 @@ impl LiveBridge {
                 .values()
                 .find(|p| p.hint.account_id == account_id)
                 .ok_or(BridgeError::Disconnected)?;
+            if peer.outdated {
+                return Err(BridgeError::Outdated);
+            }
             if peer.hint.preferred_scope != scope || !reg.accounts.contains(&peer.hint) {
                 return Err(BridgeError::ScopeMismatch);
             }
@@ -370,8 +430,7 @@ impl Drop for LiveBridge {
 
 fn accept_loop(
     listener: TcpListener,
-    origin_policy: OriginPolicy,
-    expected_token: String,
+    ctx: Arc<ServerContext>,
     shutdown: Arc<AtomicBool>,
     registry: Arc<Mutex<BridgeRegistry>>,
     tx: mpsc::SyncSender<BridgeEvent>,
@@ -392,7 +451,7 @@ fn accept_loop(
         }
         let permit = Arc::clone(&permits);
         let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
-        let token = expected_token.clone();
+        let ctx_conn = Arc::clone(&ctx);
         let reg = Arc::clone(&registry);
         let tx_conn = tx.clone();
         let shutdown_conn = Arc::clone(&shutdown);
@@ -401,15 +460,7 @@ fn accept_loop(
             .name("markbay-peer".into())
             .spawn(move || {
                 let _permit = permit;
-                handle_connection(
-                    conn_id,
-                    stream,
-                    origin_policy,
-                    &token,
-                    &shutdown_conn,
-                    &reg,
-                    &tx_conn,
-                );
+                handle_connection(conn_id, stream, &ctx_conn, &shutdown_conn, &reg, &tx_conn);
             })
         {
             eprintln!("MarkBay: unable to start bridge worker: {err}");
@@ -420,13 +471,21 @@ fn accept_loop(
 fn handle_connection(
     conn_id: u64,
     stream: TcpStream,
-    origin_policy: OriginPolicy,
-    expected_token: &str,
+    ctx: &ServerContext,
     shutdown: &AtomicBool,
     registry: &Mutex<BridgeRegistry>,
     tx: &mpsc::SyncSender<BridgeEvent>,
 ) {
-    let Ok((mut reader, writer)) = accept_websocket(stream, origin_policy) else {
+    let Ok((request, reader, write_half)) = read_http_request(stream) else {
+        return;
+    };
+    if !request.is_websocket_upgrade {
+        handle_setup_http(&request, write_half, ctx, registry);
+        return;
+    }
+    let Ok((mut reader, writer)) =
+        complete_websocket_handshake(&request, reader, write_half, ctx.origin_policy)
+    else {
         return;
     };
     let writer = Arc::new(writer);
@@ -444,7 +503,7 @@ fn handle_connection(
     let Some(presented_token) = hello.token.as_deref() else {
         return;
     };
-    if !constant_time_eq(presented_token.as_bytes(), expected_token.as_bytes()) {
+    if !constant_time_eq(presented_token.as_bytes(), ctx.ws_token.as_bytes()) {
         return;
     }
     let browser = match hello.browser.as_deref() {
@@ -452,6 +511,7 @@ fn handle_connection(
         Some("Chrome") => Browser::Chrome,
         _ => return,
     };
+    let outdated = hello.bundle_hash.as_deref() != Some(ctx.bundle_hash.as_str());
     let (Some(instance), Some(scopes)) = (hello.instance_id, hello.scopes) else {
         return;
     };
@@ -467,25 +527,56 @@ fn handle_connection(
     if reader.set_idle_timeout(Duration::from_secs(65)).is_err() {
         return;
     }
-    {
+    let displaced = {
         let Ok(mut reg) = registry.lock() else { return };
-        if reg.accounts != accounts || reg.peers.values().any(|p| p.hint.account_id == *account_id)
-        {
+        if reg.accounts != accounts {
             return;
         }
+        let existing = reg
+            .peers
+            .iter()
+            .find(|(_, p)| p.hint.account_id == *account_id)
+            .map(|(id, p)| (*id, p.outdated, Arc::clone(&p.writer)));
+        let displaced = match existing {
+            Some((old_id, old_outdated, old_writer)) => {
+                // A reloaded extension must be able to replace its stale
+                // connection immediately; other duplicates stay rejected.
+                if outdated || !old_outdated {
+                    return;
+                }
+                reg.peers.remove(&old_id);
+                Some(old_writer)
+            }
+            None => None,
+        };
         reg.peers.insert(
             conn_id,
             PeerEntry {
                 hint: hint.clone(),
                 writer: Arc::clone(&writer),
+                outdated,
             },
         );
+        displaced
+    };
+    if let Some(old_writer) = displaced {
+        old_writer.shutdown();
     }
-    let connected = tx.send(BridgeEvent::Connected {
-        account_id: account_id.clone(),
-        browser,
-        scopes,
-    });
+    let connected = if outdated {
+        let reload = json!({
+            "type": "reload",
+            "bundleHash": ctx.bundle_hash.as_str(),
+        })
+        .to_string();
+        let _ = writer.send_text(&reload);
+        Ok(())
+    } else {
+        tx.send(BridgeEvent::Connected {
+            account_id: account_id.clone(),
+            browser,
+            scopes,
+        })
+    };
     while connected.is_ok() && !shutdown.load(Ordering::SeqCst) {
         let next = match reader.next_message(&writer) {
             Ok(Some(raw)) => raw,
@@ -500,6 +591,7 @@ fn handle_connection(
                     break;
                 }
             }
+            _ if outdated => {}
             "applyResult" => {
                 let revision = msg.request_id.unwrap_or(0);
                 let result = if msg.ok != Some(true) {
@@ -537,13 +629,204 @@ fn handle_connection(
         }
     }
 
-    if let Ok(mut reg) = registry.lock() {
-        reg.peers.remove(&conn_id);
+    let removed = registry
+        .lock()
+        .ok()
+        .is_some_and(|mut reg| reg.peers.remove(&conn_id).is_some());
+    if removed {
+        if let Err(_closed) = tx.send(BridgeEvent::Disconnected {
+            account_id: account_id.clone(),
+        }) {
+            // The UI receiver has shut down.
+        }
     }
-    if let Err(_closed) = tx.send(BridgeEvent::Disconnected {
-        account_id: account_id.clone(),
-    }) {
-        // The UI receiver has shut down.
+}
+
+fn handle_setup_http(
+    request: &IncomingRequest,
+    mut stream: TcpStream,
+    ctx: &ServerContext,
+    registry: &Mutex<BridgeRegistry>,
+) {
+    let path = request
+        .target
+        .split_once('?')
+        .map_or(request.target.as_str(), |(p, _)| p);
+    let token_ok = query_param(&request.target, "t")
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), ctx.setup_token.as_bytes()));
+    if !token_ok {
+        write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            "Forbidden",
+        );
+        return;
+    }
+
+    match (request.method.as_str(), path) {
+        ("GET", "/setup") => {
+            let Some(account_id) = query_param(&request.target, "a") else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "Not found",
+                );
+                return;
+            };
+            let lookup = registry.lock().ok().and_then(|reg| {
+                let hint = reg
+                    .accounts
+                    .iter()
+                    .find(|a| a.account_id == account_id)?
+                    .clone();
+                let connected = reg
+                    .peers
+                    .values()
+                    .any(|p| p.hint.account_id == account_id && !p.outdated);
+                let outdated = reg
+                    .peers
+                    .values()
+                    .any(|p| p.hint.account_id == account_id && p.outdated);
+                Some((hint, connected, outdated))
+            });
+            let Some((hint, connected, outdated)) = lookup else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "Unknown account",
+                );
+                return;
+            };
+            let raw_label = query_param(&request.target, "n")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| hint.account_id.clone());
+            let label: String = raw_label.chars().take(80).collect();
+            let lang = query_param(&request.target, "lang").unwrap_or_else(|| "zh".to_string());
+            let probe = if connected || outdated {
+                ProfileBridgeProbe::default()
+            } else {
+                probe_profile_bridge(&hint.profile_dir, Some(&ctx.extension_dir))
+            };
+            let html = render_setup_page(&SetupPageModel {
+                account_id: &hint.account_id,
+                account_label: &label,
+                browser: hint.browser,
+                extension_dir: &ctx.extension_dir,
+                setup_token: &ctx.setup_token,
+                lang: &lang,
+                connected,
+                outdated,
+                probe,
+            });
+            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html);
+        }
+        ("GET", "/setup/status") => {
+            let Some(account_id) = query_param(&request.target, "a") else {
+                write_http_response(&mut stream, "404 Not Found", "application/json", "{}");
+                return;
+            };
+            let lookup = registry.lock().ok().and_then(|reg| {
+                let profile_dir = reg
+                    .accounts
+                    .iter()
+                    .find(|a| a.account_id == account_id)?
+                    .profile_dir
+                    .clone();
+                let connected = reg
+                    .peers
+                    .values()
+                    .any(|p| p.hint.account_id == account_id && !p.outdated);
+                let outdated = reg
+                    .peers
+                    .values()
+                    .any(|p| p.hint.account_id == account_id && p.outdated);
+                Some((profile_dir, connected, outdated))
+            });
+            let Some((profile_dir, connected, outdated)) = lookup else {
+                write_http_response(&mut stream, "404 Not Found", "application/json", "{}");
+                return;
+            };
+            // Connected and outdated states are answered from the bridge
+            // registry; only a profile that still needs setup reads the
+            // browser's potentially large Preferences files.
+            let (installed, developer_mode) = if connected || outdated {
+                ("installed", false)
+            } else {
+                let probe = probe_profile_bridge(&profile_dir, Some(&ctx.extension_dir));
+                let installed = match probe.extension {
+                    ProfileExtensionState::Installed => "installed",
+                    ProfileExtensionState::Disabled => "disabled",
+                    ProfileExtensionState::PathMismatch => "mismatch",
+                    ProfileExtensionState::NotInstalled => "not_installed",
+                };
+                (installed, probe.developer_mode)
+            };
+            let body = json!({
+                "connected": connected,
+                "outdated": outdated,
+                "installed": installed,
+                "developerMode": developer_mode,
+            })
+            .to_string();
+            write_http_response(&mut stream, "200 OK", "application/json", &body);
+        }
+        ("POST", "/setup/reveal") => {
+            let expected_origin = format!("http://127.0.0.1:{}", ctx.port);
+            let origin_ok = request
+                .origin
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(&expected_origin));
+            let site_ok = request
+                .sec_fetch_site
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("same-origin"));
+            if !origin_ok || !site_ok {
+                write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    "Forbidden",
+                );
+                return;
+            }
+            match reveal_extension_folder(&ctx.extension_dir) {
+                Ok(()) => {
+                    write_http_response(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#)
+                }
+                Err(_) => write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    r#"{"ok":false}"#,
+                ),
+            }
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                "Not found",
+            );
+        }
+    }
+}
+
+fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if stream.write_all(header.as_bytes()).is_ok() {
+        if let Err(_err) = stream.write_all(body.as_bytes()) {
+            // Peer closed before reading response.
+        }
+    }
+    if let Err(_err) = stream.flush() {
+        // Peer closed before flush completed.
     }
 }
 
@@ -615,27 +898,19 @@ fn dir_contains_bytes(dir: &Path, needle: &[u8]) -> bool {
 /// Best-effort read-only check for whether a profile already has the companion
 /// extension installed.
 pub fn is_extension_installed_in_profile(profile_dir: &Path) -> bool {
-    if profile_dir
-        .join("Local Extension Settings")
-        .join(EXTENSION_ID)
-        .is_dir()
-    {
-        return true;
+    probe_profile_bridge(profile_dir, None).extension == ProfileExtensionState::Installed
+}
+
+/// Deterministic SHA-256 hash over all static unpacked extension assets.
+pub fn extension_bundle_hash() -> String {
+    let mut material = Vec::new();
+    for &(name, contents) in EXTENSION_ASSETS {
+        material.extend_from_slice(name.as_bytes());
+        material.push(0);
+        material.extend_from_slice(contents);
+        material.push(0);
     }
-    let needle = EXTENSION_ID.as_bytes();
-    for file_name in ["Preferences", "Secure Preferences"] {
-        let path = profile_dir.join(file_name);
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
-                if let Ok(bytes) = fs::read(&path) {
-                    if bytes.windows(needle.len()).any(|w| w == needle) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    sha256_hex(&material)
 }
 
 /// Write the unpacked live bridge extension and `bridge.json` to `<data_dir>/MarkBay-Bridge`.
@@ -665,10 +940,20 @@ fn write_extension_bundle(dir: &Path, port: u16, token: &str) -> Result<(), Brid
             atomic_write(&target, contents)?;
         }
     }
+    let bundle_hash = extension_bundle_hash();
+    let version_js = format!("\"use strict\";\nconst BUNDLE_HASH = \"{bundle_hash}\";\n");
+    let version_path = dir.join("version.js");
+    if fs::read(&version_path)
+        .ok()
+        .is_none_or(|existing| existing != version_js.as_bytes())
+    {
+        atomic_write(&version_path, version_js.as_bytes())?;
+    }
     let bridge_cfg = json!({
         "port": port,
         "token": token,
         "extensionId": EXTENSION_ID,
+        "bundleHash": bundle_hash,
     });
     atomic_write(&dir.join("bridge.json"), bridge_cfg.to_string().as_bytes())?;
     Ok(())
@@ -776,18 +1061,12 @@ pub fn merge_live_into_file(
     live_roots: &[Vec<LiveNode>; 3],
 ) -> BookmarksFile {
     let template = base.cloned().unwrap_or_else(default_empty_file);
-    let mut by_id: HashMap<String, &BookmarkNode> = HashMap::new();
-    if let Some(b) = base {
-        crate::ops::walk_nodes(b, |n| {
-            if !crate::ops::is_root_id(b, &n.id) {
-                by_id.insert(n.id.clone(), n);
-            }
-        });
-    }
-    if let Some(s) = staged_hint {
-        crate::ops::walk_nodes(s, |n| {
-            if !crate::ops::is_root_id(s, &n.id) {
-                by_id.entry(n.id.clone()).or_insert(n);
+    // Prefer confirmed identities when a staged edit reuses an ID.
+    let mut by_id = HashMap::new();
+    for file in base.into_iter().chain(staged_hint) {
+        crate::ops::walk_nodes(file, |node| {
+            if !crate::ops::is_root_id(file, &node.id) {
+                by_id.entry(node.id.as_str()).or_insert(node);
             }
         });
     }
@@ -826,7 +1105,7 @@ pub fn merge_live_into_file(
     let next_fallback_id = max_id.saturating_add(1);
 
     struct Builder<'a> {
-        by_id: HashMap<String, &'a BookmarkNode>,
+        by_id: HashMap<&'a str, &'a BookmarkNode>,
         used_ids: HashSet<u64>,
         used_guids: HashSet<String>,
         next_fallback_id: u64,
@@ -908,39 +1187,38 @@ pub fn merge_live_into_file(
                 .or_else(|| prior.and_then(|p| p.date_added.clone()))
                 .or_else(|| Some(now_chromium_micros()));
 
-            match &live.children {
+            let mut node = match &live.children {
                 Some(children) => {
-                    let child_hints = prior.map(|p| p.children.as_slice());
-                    let built_children = self.build_list(children, child_hints);
-                    let mut folder =
-                        BookmarkNode::folder(id_str, guid, live.title.clone(), built_children);
-                    folder.date_added = date_added;
-                    folder.date_modified = live
-                        .date_group_modified
-                        .and_then(unix_ms_to_chromium_micros)
-                        .or_else(|| prior.and_then(|p| p.date_modified.clone()));
-                    folder.date_last_used = prior.and_then(|p| p.date_last_used.clone());
-                    if let Some(p) = prior {
-                        folder.extra = p.extra.clone();
-                    }
-                    folder
-                }
-                None => {
-                    let mut link = BookmarkNode::link(
+                    let hints = prior.map(|p| p.children.as_slice());
+                    BookmarkNode::folder(
                         id_str,
                         guid,
                         live.title.clone(),
-                        live.url.clone().unwrap_or_default(),
-                    );
-                    link.date_added = date_added;
-                    link.date_modified = prior.and_then(|p| p.date_modified.clone());
-                    link.date_last_used = prior.and_then(|p| p.date_last_used.clone());
-                    if let Some(p) = prior {
-                        link.extra = p.extra.clone();
-                    }
-                    link
+                        self.build_list(children, hints),
+                    )
+                }
+                None => BookmarkNode::link(
+                    id_str,
+                    guid,
+                    live.title.clone(),
+                    live.url.clone().unwrap_or_default(),
+                ),
+            };
+            node.date_added = date_added;
+            if let Some(p) = prior {
+                node.date_modified = p.date_modified.clone();
+                node.date_last_used = p.date_last_used.clone();
+                node.extra = p.extra.clone();
+            }
+            if node.is_folder() {
+                if let Some(modified) = live
+                    .date_group_modified
+                    .and_then(unix_ms_to_chromium_micros)
+                {
+                    node.date_modified = Some(modified);
                 }
             }
+            node
         }
     }
 
@@ -953,18 +1231,12 @@ pub fn merge_live_into_file(
 
     let mut out = template;
     let hint_roots = staged_hint.or(base).map(BookmarksFile::roots_in_order);
-    out.roots.bookmark_bar.children = builder.build_list(
-        &live_roots[0],
-        hint_roots.as_ref().map(|r| r[0].children.as_slice()),
-    );
-    out.roots.other.children = builder.build_list(
-        &live_roots[1],
-        hint_roots.as_ref().map(|r| r[1].children.as_slice()),
-    );
-    out.roots.synced.children = builder.build_list(
-        &live_roots[2],
-        hint_roots.as_ref().map(|r| r[2].children.as_slice()),
-    );
+    for (i, root) in out.roots.in_order_mut().into_iter().enumerate() {
+        let hints = hint_roots
+            .as_ref()
+            .map(|roots| roots[i].children.as_slice());
+        root.children = builder.build_list(&live_roots[i], hints);
+    }
     out.refresh_checksums();
     out
 }
@@ -1048,6 +1320,24 @@ mod tests {
         String::from_utf8(buf).unwrap()
     }
 
+    fn open_ws(port: u16) -> (TcpStream, BufReader<TcpStream>) {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            client,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        (client, reader)
+    }
+
     #[test]
     fn live_bridge_matches_leveldb_profile_pushes_tree_and_receives_changes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1086,6 +1376,7 @@ mod tests {
             serde_json::from_slice(&fs::read(bridge.extension_dir().join("bridge.json")).unwrap())
                 .unwrap();
         let token = cfg["token"].as_str().unwrap();
+        let bundle_hash = cfg["bundleHash"].as_str().unwrap();
 
         let mut client = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
         write!(
@@ -1108,6 +1399,7 @@ mod tests {
             "token": token,
             "browser": "Chrome",
             "instanceId": "mb-inst-12345678-1234-4234-8234-123456789012",
+            "bundleHash": bundle_hash,
             "scopes": {
                 "account": [[{ "id": "10", "title": "Rust", "url": "https://www.rust-lang.org/" }], [], []]
             }
@@ -1175,6 +1467,87 @@ mod tests {
     }
 
     #[test]
+    fn outdated_extension_is_flagged_receives_reload_and_can_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let profile = tmp.path().join("Chrome/Default");
+        let instance = "mb-inst-12345678-1234-4234-8234-123456789012";
+        let ldb = profile.join("Local Extension Settings").join(EXTENSION_ID);
+        fs::create_dir_all(&ldb).unwrap();
+        fs::write(ldb.join("000003.log"), instance.as_bytes()).unwrap();
+        let hints = vec![AccountHint {
+            account_id: "chrome:Default".into(),
+            browser: Browser::Chrome,
+            profile_dir: profile,
+            preferred_scope: BookmarkScope::Local,
+        }];
+        let (bridge, rx) =
+            LiveBridge::start_with_policy(&data_dir, hints, OriginPolicy::AllowLoopbackTest)
+                .unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&fs::read(bridge.extension_dir().join("bridge.json")).unwrap())
+                .unwrap();
+        let token = cfg["token"].as_str().unwrap();
+        let bundle_hash = cfg["bundleHash"].as_str().unwrap();
+
+        // A 1.3.0 extension sends hello without bundleHash.
+        let (mut client, mut reader) = open_ws(bridge.port());
+        let old_hello = json!({
+            "type": "hello",
+            "protocol": 2,
+            "token": token,
+            "browser": "Chrome",
+            "instanceId": instance,
+            "scopes": { "local": [[], [], []] }
+        });
+        send_masked_text(&mut client, &old_hello.to_string());
+        let response: serde_json::Value =
+            serde_json::from_str(&read_server_text(&mut reader)).unwrap();
+        assert_eq!(response["type"], "reload");
+        assert_eq!(response["bundleHash"], bundle_hash);
+        assert!(rx.try_recv().is_err());
+        assert!(!bridge.is_connected("chrome:Default"));
+        assert!(bridge.connected_accounts().is_empty());
+        assert!(bridge.outdated_accounts().contains("chrome:Default"));
+
+        // Setup status reports outdated without probing Preferences.
+        let mut status = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        write!(
+            status,
+            "GET /setup/status?t={}&a=chrome%3ADefault HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            bridge.setup_token
+        )
+        .unwrap();
+        let mut raw = String::new();
+        status.read_to_string(&mut raw).unwrap();
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        let status_json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(status_json["outdated"], true);
+        assert_eq!(status_json["connected"], false);
+
+        // A reloaded extension replaces the stale connection immediately.
+        let (mut fresh, _fresh_reader) = open_ws(bridge.port());
+        let new_hello = json!({
+            "type": "hello",
+            "protocol": 2,
+            "token": token,
+            "browser": "Chrome",
+            "instanceId": instance,
+            "bundleHash": bundle_hash,
+            "scopes": { "local": [[], [], []] }
+        });
+        send_masked_text(&mut fresh, &new_hello.to_string());
+        let evt = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        match evt {
+            BridgeEvent::Connected { account_id, .. } => assert_eq!(account_id, "chrome:Default"),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        assert!(bridge.is_connected("chrome:Default"));
+        assert!(bridge.outdated_accounts().is_empty());
+        drop(client);
+    }
+
+    #[test]
     fn duplicate_instance_in_copied_profiles_is_ambiguous() {
         let tmp = tempfile::tempdir().unwrap();
         let id = "mb-inst-12345678-1234-4234-8234-123456789012";
@@ -1232,5 +1605,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn setup_http_routes_enforce_separate_token_and_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let profile = tmp.path().join("Chrome/Default");
+        fs::create_dir_all(&profile).unwrap();
+        let hints = vec![AccountHint {
+            account_id: "chrome:Default".into(),
+            browser: Browser::Chrome,
+            profile_dir: profile,
+            preferred_scope: BookmarkScope::Local,
+        }];
+        let (bridge, _rx) =
+            LiveBridge::start_with_policy(&data_dir, hints, OriginPolicy::AllowLoopbackTest)
+                .unwrap();
+
+        // Provisioned bundle includes version.js and bundleHash matching bridge.json.
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&fs::read(bridge.extension_dir().join("bridge.json")).unwrap())
+                .unwrap();
+        let bundle_hash = cfg["bundleHash"].as_str().unwrap();
+        let version_js = fs::read_to_string(bridge.extension_dir().join("version.js")).unwrap();
+        assert!(version_js.contains(bundle_hash));
+
+        // WebSocket token must NOT authorize /setup routes.
+        let ws_token = cfg["token"].as_str().unwrap();
+        let mut bad = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        write!(
+            bad,
+            "GET /setup/status?t={ws_token}&a=chrome%3ADefault HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        bad.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"));
+
+        // Valid setup URL returns HTML without leaking the WS token.
+        let setup_url = bridge.setup_url("chrome:Default", "Work", "zh");
+        let path_and_query = setup_url.split_once("127.0.0.1:").unwrap().1;
+        let target = &path_and_query[path_and_query.find('/').unwrap()..];
+        let mut ok_req = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        write!(ok_req, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut ok_resp = String::new();
+        ok_req.read_to_string(&mut ok_resp).unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200"));
+        assert!(ok_resp.contains("MarkBay"));
+        assert!(!ok_resp.contains(ws_token));
+
+        // Cross-origin POST /setup/reveal must be rejected even with valid setup token.
+        let mut csrf = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        write!(
+            csrf,
+            "POST /setup/reveal?t={} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+            bridge.setup_token
+        )
+        .unwrap();
+        let mut csrf_resp = String::new();
+        csrf.read_to_string(&mut csrf_resp).unwrap();
+        assert!(csrf_resp.starts_with("HTTP/1.1 403"));
     }
 }

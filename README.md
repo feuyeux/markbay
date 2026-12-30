@@ -40,6 +40,10 @@ The `desktop` feature is enabled by default, so the Dioxus CLI is not needed:
 cargo run --locked -p markbay
 ```
 
+On macOS, run this command from the repository (or run `sh scripts/run-macos.sh` standalone). Cargo launches `target/debug/MarkBay.app` through Launch Services; Windows and Linux run the compiled binary directly. On macOS, grant browser data access to **MarkBay** in System Settings → Privacy & Security → Files & Folders (or Full Disk Access) — MarkBay detects granted permissions automatically without restarting or manual rescanning. Your terminal and IDE do not need access. Running the bare `target/debug/MarkBay` executable bypasses this launch path.
+
+The development app uses `com.markbay.app.dev`, separate from the packaged app (`com.markbay.app`). Unchanged builds skip re-signing automatically so macOS privacy grants stay valid. Local builds default to ad hoc signing (so macOS may ask again after code changes); to keep grants persistent across rebuilds, create a self-signed Code Signing certificate named `MarkBay Dev` in Keychain Access or set `MARKBAY_CODESIGN_IDENTITY`. Quit MarkBay with ⌘Q before rerunning Cargo after a rebuild. Interrupting Cargo only stops the launcher.
+
 > **Before your first save, make a manual copy of your browser bookmarks.** Test saving and restoring on a disposable test profile first, especially if browser sync is enabled.
 
 ## Build distribution packages
@@ -72,7 +76,7 @@ Each run also writes `SHA256SUMS-<platform>-<arch>.txt` next to the artifacts. P
 ## Editing and copying
 
 1. **Pick an account.** MarkBay scans Chrome and Edge profiles, including signed-out profiles. It prefers `AccountBookmarks` over `Bookmarks` and skips missing, unreadable, and read-only accounts.
-2. **Connect the bridge.** MarkBay creates a `MarkBay-Bridge` folder beside the [backups folder](#saving-and-recovery). In the target profile, visit `chrome://extensions` or `edge://extensions`, enable Developer mode, and choose **Load unpacked**. Select that folder and check the profile’s badge in **Cloud sync**. Repeat this step in each profile you choose. MarkBay leaves browser preferences and developer mode unchanged. A connection requires a unique extension instance in the matching profile and the expected bookmark scope. Ambiguous or missing matches stay offline.
+2. **Connect the bridge.** Click **Install** (or **Connect** for already-installed profiles) next to any account in the sidebar, **Cloud sync**, or **Copy all bookmarks**. MarkBay automatically opens the exact Chrome / Edge profile with an interactive setup guide, highlights the `MarkBay-Bridge` folder in Finder / Explorer, copies its path, and detects the connection live. Once installed, already-installed profiles wake in one click and future MarkBay upgrades reload the extension automatically. MarkBay never modifies browser preferences or developer mode. A connection requires a unique extension instance in the matching profile and the expected bookmark scope. Ambiguous or missing matches stay offline.
 3. **Find and edit links.** Search matches every space-separated term against the title, URL, or folder path in the current account. Duplicate detection ignores URL fragments but keeps query strings. Check anchors before deleting duplicates.
 4. **Copy an account.** Click **Copy all bookmarks** or use **Sync once** to target the other browser. Check the destination accounts and review the list before confirming. Every copy uses the entire source tree, even with a search or selection active. **An empty source clears every confirmed target.** If a reviewed tree changes before confirmation, review the selection again. Undo reverses a batch in one step. A failed save or external change clears undo and redo history for the affected profile.
 

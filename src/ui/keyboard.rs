@@ -115,7 +115,7 @@ pub(super) fn key_shortcut(mut state: Signal<AppState>, evt: KeyboardEvent) {
             }
             "c" if shift => {
                 evt.prevent_default();
-                state.write().open_copy_dialog();
+                state.write().open_copy_selected();
                 return;
             }
             "c" if !state.read().selection.is_empty() => {

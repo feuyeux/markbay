@@ -206,11 +206,22 @@ impl WsReader {
     }
 }
 
-/// Perform an RFC 6455 server handshake on `stream`, enforcing `origin_policy`.
-pub fn accept_websocket(
+/// Parsed HTTP/1.1 request line and relevant security headers from a loopback peer.
+#[derive(Debug, Clone)]
+pub struct IncomingRequest {
+    pub method: String,
+    pub target: String,
+    pub origin: Option<String>,
+    pub sec_fetch_site: Option<String>,
+    pub is_websocket_upgrade: bool,
+    pub ws_key: Option<String>,
+}
+
+/// Read an HTTP/1.1 request header block on `stream` before routing it to
+/// either the WebSocket upgrade path or the loopback setup helper.
+pub fn read_http_request(
     stream: TcpStream,
-    origin_policy: OriginPolicy,
-) -> io::Result<(WsReader, WsWriter)> {
+) -> io::Result<(IncomingRequest, BufReader<TcpStream>, TcpStream)> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -220,16 +231,20 @@ pub fn accept_websocket(
 
     let mut request_line = String::new();
     read_bounded_line(&mut reader, &mut request_line)?;
-    if !request_line.starts_with("GET ") {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    if !matches!(method, "GET" | "POST") || !target.starts_with('/') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid websocket HTTP method",
+            "invalid HTTP request line",
         ));
     }
 
     let mut ws_key: Option<String> = None;
     let mut origin: Option<String> = None;
-    let mut is_upgrade = false;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut is_websocket_upgrade = false;
 
     for _ in 0..MAX_HEADER_COUNT {
         let mut line = String::new();
@@ -244,15 +259,38 @@ pub fn accept_websocket(
                 ws_key = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("origin") {
                 origin = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("upgrade")
                 && value.eq_ignore_ascii_case("websocket")
             {
-                is_upgrade = true;
+                is_websocket_upgrade = true;
             }
         }
     }
 
-    if !is_upgrade {
+    Ok((
+        IncomingRequest {
+            method: method.to_string(),
+            target: target.to_string(),
+            origin,
+            sec_fetch_site,
+            is_websocket_upgrade,
+            ws_key,
+        },
+        reader,
+        writer_stream,
+    ))
+}
+
+/// Complete an RFC 6455 handshake on a previously parsed request.
+pub fn complete_websocket_handshake(
+    request: &IncomingRequest,
+    reader: BufReader<TcpStream>,
+    mut write_half: TcpStream,
+    origin_policy: OriginPolicy,
+) -> io::Result<(WsReader, WsWriter)> {
+    if request.method != "GET" || !request.is_websocket_upgrade {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing Upgrade: websocket header",
@@ -262,7 +300,8 @@ pub fn accept_websocket(
     match origin_policy {
         OriginPolicy::ExtensionOnly(ext_id) => {
             let expected = format!("chrome-extension://{ext_id}");
-            let ok = origin
+            let ok = request
+                .origin
                 .as_deref()
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected));
             if !ok {
@@ -275,19 +314,18 @@ pub fn accept_websocket(
         OriginPolicy::AllowLoopbackTest => {}
     }
 
-    let Some(ws_key) = ws_key.filter(|k| !k.is_empty()) else {
+    let Some(ws_key) = request.ws_key.as_deref().filter(|k| !k.is_empty()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing Sec-WebSocket-Key",
         ));
     };
 
-    let accept = websocket_accept_key(&ws_key);
+    let accept = websocket_accept_key(ws_key);
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
 
-    let mut write_half = writer_stream;
     write_half.write_all(response.as_bytes())?;
     write_half.flush()?;
 
@@ -298,6 +336,15 @@ pub fn accept_websocket(
             inner: Mutex::new(write_half),
         },
     ))
+}
+
+/// Perform an RFC 6455 server handshake on `stream`, enforcing `origin_policy`.
+pub fn accept_websocket(
+    stream: TcpStream,
+    origin_policy: OriginPolicy,
+) -> io::Result<(WsReader, WsWriter)> {
+    let (request, reader, write_half) = read_http_request(stream)?;
+    complete_websocket_handshake(&request, reader, write_half, origin_policy)
 }
 
 fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> io::Result<()> {

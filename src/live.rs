@@ -6,18 +6,23 @@
 //! save.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use markbay_core::bridge_setup::{
+    launch_browser_profile, probe_profile_bridge, reveal_extension_folder, LaunchMode,
+    ProfileBridgeProbe,
+};
 use markbay_core::guard;
 use markbay_core::live_bridge::{
     merge_live_into_file, AccountHint, BookmarkScope, BridgeEvent, LiveBridge, ScopeSnapshots,
+    BRIDGE_DIR_NAME,
 };
-use markbay_core::model::BookmarksFile;
-use markbay_core::service::{self, WorkspaceSnapshot};
+use markbay_core::model::{BookmarksFile, Browser};
+use markbay_core::service;
 
 use crate::state::{AppState, SyncRequest};
 
@@ -31,7 +36,7 @@ struct Runtime {
 
 #[derive(Default)]
 struct BridgeEvents {
-    completed: HashMap<(String, u64), Result<ScopeSnapshots, String>>,
+    pending: HashMap<(String, u64), Option<ApplyResult>>,
     remote_updates: HashMap<String, ScopeSnapshots>,
 }
 
@@ -46,9 +51,9 @@ fn runtime_cell() -> &'static Mutex<Option<Runtime>> {
     RUNTIME.get_or_init(|| Mutex::new(None))
 }
 
-/// Start the bridge once for this app process. A failure leaves the ordinary
-/// local-file save path working and is kept for the sync modal to display.
-pub fn start(snapshot: &WorkspaceSnapshot) -> Result<(), String> {
+/// Start the bridge once for this app process without touching browser profile
+/// directories yet. Account hints are pushed as soon as the UI scan completes.
+pub fn start(data_dir: &Path) -> Result<(), String> {
     let cell = runtime_cell();
     let Ok(mut cell) = cell.lock() else {
         let err = "实时同步服务锁异常".to_string();
@@ -58,8 +63,7 @@ pub fn start(snapshot: &WorkspaceSnapshot) -> Result<(), String> {
     if cell.is_some() {
         return Ok(());
     }
-    let hints = hints_from_snapshot(snapshot);
-    match LiveBridge::start(&snapshot.data_dir, hints) {
+    match LiveBridge::start(data_dir, Vec::new()) {
         Ok((bridge, rx)) => {
             *cell = Some(Runtime {
                 bridge: Arc::new(bridge),
@@ -81,77 +85,132 @@ pub fn start_error() -> Option<String> {
 }
 
 pub fn connected_accounts() -> HashSet<String> {
-    let cell = runtime_cell();
-    let Ok(cell) = cell.lock() else {
-        return HashSet::new();
-    };
-    cell.as_ref()
-        .map(|runtime| runtime.bridge.connected_accounts())
+    active_bridge()
+        .map(|bridge| bridge.connected_accounts())
         .unwrap_or_default()
 }
 
-pub fn is_connected(account_id: &str) -> bool {
-    let cell = runtime_cell();
-    let Ok(cell) = cell.lock() else {
-        return false;
-    };
-    cell.as_ref()
-        .is_some_and(|runtime| runtime.bridge.is_connected(account_id))
+pub fn outdated_accounts() -> HashSet<String> {
+    active_bridge()
+        .map(|bridge| bridge.outdated_accounts())
+        .unwrap_or_default()
 }
 
-pub fn next_revision() -> u64 {
-    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+pub fn extension_dir(data_dir: &Path) -> PathBuf {
+    active_bridge()
+        .map(|bridge| bridge.extension_dir().to_path_buf())
+        .unwrap_or_else(|_| data_dir.join(BRIDGE_DIR_NAME))
+}
+
+pub fn probe_all_accounts<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    data_dir: &Path,
+) -> HashMap<String, ProfileBridgeProbe> {
+    let expected = extension_dir(data_dir);
+    entries
+        .into_iter()
+        .map(|(id, profile_dir)| {
+            (
+                id.to_owned(),
+                probe_profile_bridge(profile_dir, Some(&expected)),
+            )
+        })
+        .collect()
+}
+
+pub fn wake_profile(browser: Browser, profile_dir: &Path) -> Result<(), String> {
+    launch_browser_profile(browser, profile_dir, LaunchMode::WakeProfile)
+}
+
+pub fn open_guided_setup(
+    account_id: &str,
+    label: &str,
+    browser: Browser,
+    profile_dir: &Path,
+    lang: &str,
+) -> Result<(), String> {
+    let url = active_bridge()
+        .ok()
+        .map(|bridge| bridge.setup_url(account_id, label, lang));
+    match url.as_deref() {
+        Some(url) => launch_browser_profile(browser, profile_dir, LaunchMode::OpenUrl(url)),
+        None => launch_browser_profile(browser, profile_dir, LaunchMode::WakeProfile),
+    }
+}
+
+pub fn reveal_extension_dir(data_dir: &Path) -> Result<(), String> {
+    reveal_extension_folder(&extension_dir(data_dir))
+}
+
+fn is_connected(account_id: &str) -> bool {
+    active_bridge().is_ok_and(|bridge| bridge.is_connected(account_id))
 }
 
 // Never hold the runtime mutex across socket writes, directory scans or
 // full-tree serialization. Both the UI poll and the ack dispatcher use it.
 fn active_bridge() -> Result<Arc<LiveBridge>, String> {
-    let cell = runtime_cell()
-        .lock()
-        .map_err(|_| "实时同步服务锁异常".to_owned())?;
-    cell.as_ref()
-        .map(|runtime| Arc::clone(&runtime.bridge))
-        .ok_or_else(|| "实时同步服务尚未启动，请重启 MarkBay。".to_owned())
+    with_runtime(|runtime| Arc::clone(&runtime.bridge))
 }
 
-/// Wait until the extension confirms that `revision` was applied (successfully
-/// or not) to the bound browser profile. Other events are retained for the
-/// periodic UI poll.
-pub fn wait_applied(
-    account_id: &str,
-    revision: u64,
-    timeout: Duration,
-) -> Result<ScopeSnapshots, String> {
-    let deadline = Instant::now() + timeout;
-    let key = (account_id.to_string(), revision);
-    loop {
-        {
-            let cell = runtime_cell();
-            let Ok(mut cell) = cell.lock() else {
-                return Err("实时同步服务锁异常".to_string());
-            };
-            let Some(runtime) = cell.as_mut() else {
-                return Err("实时同步服务尚未启动，请重启 MarkBay。".to_string());
-            };
-            pump(runtime);
-            if let Some(result) = runtime.events.completed.remove(&key) {
+type ApplyResult = Result<ScopeSnapshots, String>;
+
+// Register before writing to the socket so an immediate reply cannot race
+// the UI poll. Release the slot on send failure, timeout, disconnect or unwind.
+struct PendingApply {
+    key: (String, u64),
+}
+
+impl PendingApply {
+    fn register(account_id: &str) -> Result<Self, String> {
+        let key = (
+            account_id.to_owned(),
+            NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+        );
+        with_runtime(|runtime| {
+            runtime.events.pending.insert(key.clone(), None);
+        })?;
+        Ok(Self { key })
+    }
+
+    fn wait(self, timeout: Duration) -> ApplyResult {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let reply = with_runtime(|runtime| {
+                pump(runtime);
+                let pending = &mut runtime.events.pending;
+                let result = if pending.get(&self.key).is_some_and(Option::is_some) {
+                    return pending.remove(&self.key).flatten();
+                } else if !runtime.bridge.is_connected(&self.key.0) {
+                    "实时同步连接已断开，保存尚未完成；请重新连接后再试。"
+                } else if Instant::now() >= deadline {
+                    "等待浏览器实时同步响应超时；请在扩展弹窗中确认已连接后重试。"
+                } else {
+                    return None;
+                };
+                pending.remove(&self.key);
+                Some(Err(result.into()))
+            })?;
+            if let Some(result) = reply {
                 return result;
             }
-            if !runtime.bridge.is_connected(account_id) {
-                return Err("实时同步连接已断开，保存尚未完成；请重新连接后再试。".to_string());
-            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if Instant::now() >= deadline {
-            let cell = runtime_cell();
-            if let Ok(mut cell) = cell.lock() {
-                if let Some(runtime) = cell.as_mut() {
-                    runtime.events.completed.remove(&key);
-                }
-            }
-            return Err("等待浏览器实时同步响应超时；请在扩展弹窗中确认已连接后重试。".to_string());
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+impl Drop for PendingApply {
+    fn drop(&mut self) {
+        let _ = with_runtime(|runtime| runtime.events.pending.remove(&self.key));
+    }
+}
+
+fn with_runtime<T>(f: impl FnOnce(&mut Runtime) -> T) -> Result<T, String> {
+    let mut cell = runtime_cell()
+        .lock()
+        .map_err(|_| "实时同步服务锁异常".to_owned())?;
+    cell.as_mut()
+        .map(f)
+        .ok_or_else(|| "实时同步服务尚未启动，请重启 MarkBay。".to_owned())
 }
 
 pub fn refresh_accounts(hints: Vec<AccountHint>) -> Result<(), String> {
@@ -160,32 +219,18 @@ pub fn refresh_accounts(hints: Vec<AccountHint>) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-pub fn poll_idle() {
-    let cell = runtime_cell();
-    let Ok(mut cell) = cell.lock() else {
-        return;
-    };
-    if let Some(runtime) = cell.as_mut() {
-        pump(runtime);
-    }
-}
-
 pub fn drain_remote_updates(state: &AppState) -> Vec<(String, ScopeSnapshots)> {
-    let cell = runtime_cell();
-    let Ok(mut cell) = cell.lock() else {
-        return Vec::new();
-    };
-    let Some(runtime) = cell.as_mut() else {
-        return Vec::new();
-    };
-    pump(runtime);
-    // Keep changes that arrived after an acknowledgement until the UI has
-    // committed the batch, even when another profile takes longer to finish.
-    runtime
-        .events
-        .remote_updates
-        .extract_if(|id, _| !state.account_syncing(id))
-        .collect()
+    with_runtime(|runtime| {
+        pump(runtime);
+        // Keep changes that arrived after an acknowledgement until the UI has
+        // committed the batch, even when another profile takes longer to finish.
+        runtime
+            .events
+            .remote_updates
+            .extract_if(|id, _| !state.account_syncing(id))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -251,10 +296,7 @@ pub fn apply_batch_blocking(data_dir: &Path, requests: Vec<SyncRequest>) -> Vec<
             outcomes.push(BatchApplyOutcome {
                 account_id: req.account_id,
                 edit_seq: req.edit_seq,
-                result: Err(
-                    "该账号未连接实时同步。请在目标浏览器账号中加载 MarkBay-Bridge，连接后重试。"
-                        .into(),
-                ),
+                result: Err("该账号尚未连接实时同步，请点击右侧按钮一键连接或安装插件。".into()),
             });
         } else {
             disk_reqs.push(req);
@@ -297,38 +339,36 @@ fn apply_bridge_batch<'a>(
         result,
     };
     for req in reqs {
-        let revision = next_revision();
         let sent = backup(req).and_then(|backed_up| {
+            let pending = PendingApply::register(&req.account_id)?;
             active_bridge()?
                 .push_checked_tree(
                     &req.account_id,
                     req.scope,
-                    revision,
+                    pending.key.1,
                     &req.desired,
                     req.base_file.as_deref(),
                 )
                 .map_err(|err| err.to_string())?;
-            Ok(backed_up)
+            Ok((pending, backed_up))
         });
         match sent {
-            Ok(backed_up) => in_flight.push((req, revision, backed_up)),
+            Ok((pending, backed_up)) => in_flight.push((req, pending, backed_up)),
             Err(err) => outcomes.push(outcome(req, Err(err))),
         }
     }
 
-    for (req, revision, backed_up) in in_flight {
-        let result = finish_bridge_applied(req, revision).map(|mut res| {
-            res.backed_up = backed_up;
-            res
-        });
+    for (req, pending, backed_up) in in_flight {
+        let result = pending
+            .wait(Duration::from_secs(30))
+            .and_then(|snapshots| verify_bridge_readback(req, &snapshots))
+            .map(|mut res| {
+                res.backed_up = backed_up;
+                res
+            });
         outcomes.push(outcome(req, result));
     }
     outcomes
-}
-
-fn finish_bridge_applied(req: &SyncRequest, revision: u64) -> Result<LiveApplyResult, String> {
-    let snapshots = wait_applied(&req.account_id, revision, Duration::from_secs(30))?;
-    verify_bridge_readback(req, &snapshots)
 }
 
 fn verify_bridge_readback(
@@ -367,12 +407,16 @@ fn record_event(events: &mut BridgeEvents, event: BridgeEvent) {
             revision,
             result,
         } => {
+            let key = (account_id, revision);
+            let Some(slot @ None) = events.pending.get_mut(&key) else {
+                return;
+            };
             // A successful readback supersedes earlier snapshots (including
             // the initial hello) still waiting for the next UI poll.
             if result.is_ok() {
-                events.remote_updates.remove(&account_id);
+                events.remote_updates.remove(&key.0);
             }
-            events.completed.insert((account_id, revision), result);
+            *slot = Some(result);
         }
         BridgeEvent::Connected {
             account_id, scopes, ..
@@ -403,15 +447,6 @@ fn hint_for(account: &service::LoadedAccount) -> AccountHint {
         profile_dir: account.info.profile_dir.clone(),
         preferred_scope: scope_for(account),
     }
-}
-
-pub fn hints_from_snapshot(snapshot: &WorkspaceSnapshot) -> Vec<AccountHint> {
-    snapshot
-        .accounts
-        .iter()
-        .filter(|a| a.file.is_some() && a.error.is_none() && !a.read_only)
-        .map(hint_for)
-        .collect()
 }
 
 pub fn hints_from_state(state: &AppState) -> Vec<AccountHint> {

@@ -7,7 +7,7 @@
 )]
 
 use super::*;
-use markbay_core::live_bridge::{LiveNode, ScopeSnapshots};
+use markbay_core::live_bridge::{BookmarkScope, LiveNode, ScopeSnapshots};
 use markbay_core::model::BookmarkRoots;
 use serde_json::Map;
 
@@ -136,9 +136,10 @@ fn state_with_accounts() -> AppState {
     let accounts = loaded_accounts();
     let live_connected: HashSet<String> = accounts.iter().map(|a| a.id().to_string()).collect();
     AppState {
+        loading: false,
         accounts,
         current: "chrome:Default".to_string(),
-        rail_filter: Browser::Chrome,
+        rail_filter: Some(Browser::Chrome),
         tab_memory: HashMap::new(),
         hide_empty_accounts: false,
         theme: Theme::Light,
@@ -154,11 +155,15 @@ fn state_with_accounts() -> AppState {
         drag: None,
         data_dir: PathBuf::from("C:/fixture/data"),
         live_connected,
+        bridge_outdated: HashSet::new(),
         live_error: None,
+        bridge_probes: HashMap::new(),
+        active_setup_account: None,
         pending_sync: Vec::new(),
         sync_tick: 0,
         hints_epoch: 1,
         warnings: Vec::new(),
+        access_denied: Vec::new(),
         warnings_dismissed: false,
         history: Vec::new(),
         future: Vec::new(),
@@ -430,6 +435,12 @@ fn copy_always_replaces_targets_and_is_one_undo_step() {
         ));
     }
 
+    state.accounts[2].sync_problem = Some("paused".into());
+    state.undo();
+    assert!(state.pending_sync.is_empty());
+    assert_eq!(state.accounts[1].link_count(), 4);
+    assert!(state.future.is_empty());
+    state.accounts[2].sync_problem = None;
     state.undo();
     let undo_queued = state.take_pending_sync();
     assert_eq!(undo_queued.len(), 2);
@@ -567,7 +578,7 @@ fn cloud_copy_waits_for_the_selected_profile_and_rechecks_at_confirmation() {
         .children
         .clear();
     state.live_connected.remove(id);
-    state.open_account_copy();
+    state.open_copy_dialog();
     state.copy_toggle_target(id);
     state.copy_set_filter("Edge".into());
     state.confirm_copy();
@@ -627,7 +638,7 @@ fn full_replacement_reviews_all_targets_and_immediately_syncs_with_backup() {
     ];
     state.selection.insert("6".into());
     state.search = "MDN".into();
-    state.open_account_copy();
+    state.open_copy_dialog();
     state.copy_check_all(true);
     let Some(Modal::Copy(dialog)) = &state.modal else {
         panic!()
@@ -671,7 +682,7 @@ fn empty_edge_source_warns_before_clearing_and_skips_read_only_accounts() {
         root.children.clear();
     }
     for cancel in [true, false] {
-        state.open_account_copy();
+        state.open_copy_dialog();
         state.copy_check_all(true);
         let Some(Modal::Copy(dialog)) = &state.modal else {
             panic!()
@@ -732,8 +743,7 @@ fn chrome_to_edge_shortcut_only_replaces_checked_edge_profiles() {
     assert_eq!(queued[0].account_id, "edge:Default");
 }
 
-#[test]
-fn restore_review_pins_the_selected_backup_and_cancel_leaves_bookmarks_alone() {
+fn reviewing_backup() -> (AppState, BackupInfo) {
     let mut state = state_with_accounts();
     let backup = BackupInfo {
         id: "selected".into(),
@@ -745,6 +755,25 @@ fn restore_review_pins_the_selected_backup_and_cancel_leaves_bookmarks_alone() {
     };
     state.backups.push(backup.clone());
     state.review_backup(&backup.id);
+    (state, backup)
+}
+
+#[test]
+fn restore_requires_fresh_confirmation_after_remote_change() {
+    let (mut state, _) = reviewing_backup();
+    state.apply_remote_snapshot("chrome:Default", &with_extra_link(&sample_file()));
+    state.confirm_action();
+    let Some(Modal::Backups(dialog)) = state.modal else {
+        panic!("expected backup list")
+    };
+    assert!(dialog.error.unwrap().contains("书签已变化"));
+    assert!(state.pending_sync.is_empty());
+    assert_eq!(state.accounts[0].link_count(), 5);
+}
+
+#[test]
+fn restore_review_pins_the_selected_backup_and_cancel_leaves_bookmarks_alone() {
+    let (mut state, backup) = reviewing_backup();
     state.backups.clear();
     let Some(Modal::Confirm(review)) = &state.modal else {
         panic!("restore must require confirmation");
@@ -752,7 +781,7 @@ fn restore_review_pins_the_selected_backup_and_cancel_leaves_bookmarks_alone() {
     assert!(review.body.contains(&state.accounts[0].label()));
     assert!(review.body.contains(&backup.created_at));
     assert!(
-        matches!(&review.action, ConfirmAction::RestoreBackup(selected) if **selected == backup)
+        matches!(&review.action, ConfirmAction::RestoreBackup {backup: selected, ..} if **selected == backup)
     );
     state.close_modal();
     assert!(!state.is_syncing());
@@ -776,6 +805,7 @@ fn from_snapshot_ignores_problematic_accounts() {
         running: markbay_core::guard::BrowserRunning::default(),
         data_dir: PathBuf::from("C:/fixture/data"),
         warnings: Vec::new(),
+        access_denied: Vec::new(),
     };
     let state = AppState::from_snapshot(snapshot);
     assert_eq!(state.accounts.len(), 1);
@@ -843,7 +873,7 @@ fn regression_copy_only_to_reviewed_targets() {
         .other
         .children
         .clear();
-    state.open_account_copy();
+    state.open_copy_dialog();
     state.copy_check_all(true);
     state.confirm_copy();
     let Some(Modal::Confirm(review)) = &state.modal else {
@@ -894,6 +924,7 @@ fn rescan_preserves_live_ack_until_browser_flushes() {
         running: Default::default(),
         data_dir: "C:/fixture/data".into(),
         warnings: Vec::new(),
+        access_denied: Vec::new(),
     };
     state.delete_ids(&["6".into()]);
     let requests = state.take_pending_sync();
@@ -928,7 +959,7 @@ fn reviewed_target_change_requires_a_new_confirmation() {
         .other
         .children
         .clear();
-    state.open_account_copy();
+    state.open_copy_dialog();
     state.copy_check_all(true);
     state.confirm_copy();
     assert!(matches!(state.modal, Some(Modal::Confirm(_))));
@@ -944,7 +975,7 @@ fn history_invalidation_keeps_other_batch_members() {
     for account in &mut state.accounts[1..] {
         account.draft_mut().unwrap().roots.other.children.clear();
     }
-    state.open_account_copy();
+    state.open_copy_dialog();
     state.copy_check_all(true);
     state.confirm_copy();
     state.confirm_action();
@@ -956,4 +987,371 @@ fn history_invalidation_keeps_other_batch_members() {
     assert_eq!(undo.len(), 1);
     assert_eq!(undo[0].account_id, "chrome:Profile 1");
     assert_eq!(state.accounts[2].link_count(), 5);
+}
+
+#[test]
+fn missing_drop_target_leaves_folder_unchanged() {
+    let mut state = state_with_accounts();
+    state.navigate_folder("1");
+    assert!(!state.perform_reorder(&["2".into()], "missing", false));
+    assert_eq!(state.accounts[0].staged.as_deref(), Some(&sample_file()));
+    assert!(state.history.is_empty());
+    assert!(state.pending_sync.is_empty());
+}
+
+#[test]
+fn remote_change_cancels_stale_inline_rename() {
+    let mut state = state_with_accounts();
+    state.selection.insert("6".into());
+    state.start_rename("6");
+    state.set_rename_value("stale".into());
+    state.apply_remote_snapshot("chrome:Default", &with_extra_link(&sample_file()));
+    state.commit_rename();
+    assert!(state.pending_sync.is_empty());
+    assert!(state.selection.is_empty());
+}
+
+#[test]
+fn paused_target_blocks_the_entire_reviewed_replacement() {
+    let mut state = state_with_accounts();
+    for account in &mut state.accounts[1..] {
+        account.draft_mut().unwrap().roots.other.children.clear();
+    }
+    state.open_copy_dialog();
+    state.copy_check_all(true);
+    state.confirm_copy();
+    assert!(matches!(state.modal, Some(Modal::Confirm(_))));
+    state.accounts[2].sync_problem = Some("paused".into());
+    state.confirm_action();
+    assert!(state.history.is_empty());
+    assert!(!state.is_syncing());
+    assert_eq!(state.accounts[1].link_count(), 3);
+    assert_eq!(state.accounts[2].link_count(), 3);
+}
+
+#[test]
+fn bridge_setup_helpers_classify_installed_offline_and_next_targets() {
+    use markbay_core::bridge_setup::{ProfileBridgeProbe, ProfileExtensionState};
+
+    let mut state = state_with_accounts();
+    state.live_connected.clear();
+    state.accounts[0].loaded.info.sync_enabled = true;
+    state.accounts[1].loaded.info.sync_enabled = true;
+    state.accounts[2].loaded.info.sync_enabled = true;
+
+    state.bridge_probes.insert(
+        "chrome:Default".into(),
+        ProfileBridgeProbe {
+            extension: ProfileExtensionState::Installed,
+            developer_mode: true,
+        },
+    );
+    state.bridge_probes.insert(
+        "chrome:Profile 1".into(),
+        ProfileBridgeProbe {
+            extension: ProfileExtensionState::NotInstalled,
+            developer_mode: false,
+        },
+    );
+    state.bridge_probes.insert(
+        "edge:Default".into(),
+        ProfileBridgeProbe {
+            extension: ProfileExtensionState::Disabled,
+            developer_mode: true,
+        },
+    );
+
+    let installed = state.installed_offline_accounts();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].id(), "chrome:Default");
+
+    // Outdated extensions need an explicit reload, not a wake-profile toast.
+    state.bridge_outdated.insert("chrome:Default".into());
+    assert!(state.installed_offline_accounts().is_empty());
+    state.bridge_outdated.clear();
+
+    let next = state.next_setup_account("chrome:Default").unwrap();
+    assert_eq!(next.id(), "chrome:Profile 1");
+    let next_after = state.next_setup_account("chrome:Profile 1").unwrap();
+    assert_eq!(next_after.id(), "edge:Default");
+
+    // Failed live sync on an offline cloud account attaches a one-click setup action to the toast.
+    state.delete_ids(&["6".into()]);
+    let req = state.take_pending_sync().pop().unwrap();
+    state.finish_live_sync(&req.account_id, req.edit_seq, Err("offline".into()));
+    assert_eq!(
+        state.toast.as_ref().and_then(|t| t.action.as_ref()),
+        Some(&ToastAction::SetupAccount("chrome:Default".into()))
+    );
+}
+
+#[test]
+fn selection_copy_and_drag_to_account_merge_safely_with_undo() {
+    let mut state = state_with_accounts();
+    // Give target account a unique existing bookmark that must be preserved.
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .bookmark_bar
+        .children
+        .clear();
+    state.accounts[2]
+        .draft_mut()
+        .unwrap()
+        .roots
+        .bookmark_bar
+        .children
+        .push(node(
+            "77",
+            "Edge Only",
+            "url",
+            Some("https://edge-only.example/"),
+            vec![],
+        ));
+    let before_links = state.accounts[2].link_count();
+
+    // Drag bookmark "3" ("Rust Docs") from chrome:Default directly onto edge:Default.
+    state.begin_drag("3");
+    assert!(state.drag_over_account("edge:Default"));
+    assert!(state.drop_on_account("edge:Default"));
+    assert_eq!(state.accounts[2].link_count(), before_links + 1);
+    assert!(ops::find_node(state.accounts[2].staged.as_ref().unwrap(), "77").is_some());
+
+    // Dropping the same bookmark again skips duplicate URL cleanly.
+    state.begin_drag("3");
+    assert!(!state.drop_on_account("edge:Default"));
+    assert_eq!(state.accounts[2].link_count(), before_links + 1);
+
+    // Undo restores edge:Default cleanly.
+    state.undo();
+    assert_eq!(state.accounts[2].link_count(), before_links);
+
+    // Context-aware selection copy defaults to Merge mode without destructive confirm modal.
+    state.selection.insert("3".into());
+    state.open_copy_selected();
+    let Some(Modal::Copy(dialog)) = &state.modal else {
+        panic!("expected Copy modal")
+    };
+    assert_eq!(dialog.scope, CopyScope::Selection);
+    assert_eq!(dialog.mode, CopyMode::Merge);
+    state.copy_toggle_target("edge:Default");
+    state.confirm_copy();
+    assert!(state.modal.is_none());
+    assert_eq!(state.accounts[2].link_count(), before_links + 1);
+}
+
+#[test]
+fn one_click_cleanup_and_edit_bookmark_folder_move_work_and_undo() {
+    let mut state = state_with_accounts();
+    // Duplicate cleanup keeps 1st copy and removes extras (3 Rust copies -> 1, plus MDN = 2).
+    state.navigate_smart(View::Duplicates);
+    state.cleanup_duplicate_extras();
+    assert_eq!(state.accounts[0].link_count(), 2);
+    state.undo();
+    assert_eq!(state.accounts[0].link_count(), 4);
+
+    // Empty folder cleanup removes the empty folder ("5") in 1 click.
+    state.navigate_smart(View::Empty);
+    state.cleanup_empty_folders();
+    assert!(ops::find_node(state.accounts[0].staged.as_ref().unwrap(), "5").is_none());
+    state.undo();
+    assert!(ops::find_node(state.accounts[0].staged.as_ref().unwrap(), "5").is_some());
+
+    // Edit bookmark can change title, URL, and folder in one atomic step.
+    state.open_edit_bookmark("3");
+    if let Some(Modal::EditBookmark(dialog)) = state.modal.as_mut() {
+        dialog.title = "Rust Book".into();
+        dialog.url = "https://doc.rust-lang.org/book/".into();
+        dialog.folder_id = "7".into();
+    }
+    state.submit_edit_bookmark();
+    let file = state.accounts[0].staged.as_ref().unwrap();
+    let moved = file
+        .roots
+        .other
+        .children
+        .iter()
+        .find(|n| n.id == "3")
+        .expect("bookmark moved into Other bookmarks");
+    assert_eq!(moved.name, "Rust Book");
+    assert_eq!(
+        moved.url.as_deref(),
+        Some("https://doc.rust-lang.org/book/")
+    );
+}
+
+#[test]
+fn async_startup_load_and_access_recovery_preserve_preferences() {
+    let mut state = AppState::initial_loading();
+    assert!(state.loading);
+    assert!(state.accounts.is_empty());
+    assert_eq!(state.hints_epoch, 0);
+
+    state.set_theme(Theme::Dark);
+    state.set_density(Density::Compact);
+    state.set_lang_silent(Lang::En);
+
+    // First scan hits OS permission denial on Chrome & Edge.
+    state.apply_loaded_snapshot(WorkspaceSnapshot {
+        accounts: Vec::new(),
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: vec![Browser::Chrome, Browser::Edge],
+    });
+    assert!(!state.loading);
+    assert_eq!(state.access_denied, vec![Browser::Chrome, Browser::Edge]);
+    assert_eq!(state.theme, Theme::Dark);
+    assert_eq!(state.density, Density::Compact);
+    assert_eq!(state.lang, Lang::En);
+    assert_eq!(state.hints_epoch, 1);
+    assert!(state.toast.is_none());
+
+    // Once permission is granted, background poll delivers loaded accounts.
+    let loaded = loaded_accounts()
+        .into_iter()
+        .map(|account| account.loaded)
+        .collect();
+    state.apply_loaded_snapshot(WorkspaceSnapshot {
+        accounts: loaded,
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: Vec::new(),
+    });
+    assert!(!state.loading);
+    assert!(state.access_denied.is_empty());
+    assert_eq!(state.accounts.len(), 3);
+    assert_eq!(state.theme, Theme::Dark);
+    assert_eq!(state.density, Density::Compact);
+    assert_eq!(state.lang, Lang::En);
+    assert_eq!(state.hints_epoch, 2);
+    assert!(state
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.kind == ToastKind::Success));
+}
+
+#[test]
+fn access_recovery_keeps_ui_state_until_permissions_change() {
+    let mut state = AppState::initial_loading();
+    state.set_theme(Theme::Dark);
+    let denied = || WorkspaceSnapshot {
+        accounts: Vec::new(),
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: vec![Browser::Chrome, Browser::Edge],
+    };
+    state.apply_loaded_snapshot(denied());
+
+    let chrome_loaded: Vec<_> = loaded_accounts()
+        .into_iter()
+        .filter(|a| a.loaded.info.browser == Browser::Chrome)
+        .map(|a| a.loaded)
+        .collect();
+    let partial = || WorkspaceSnapshot {
+        accounts: chrome_loaded.clone(),
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: vec![Browser::Edge],
+    };
+    assert!(state.should_apply_access_recovery(&partial()));
+    state.apply_loaded_snapshot(partial());
+    assert_eq!(state.accounts.len(), 2);
+    assert_eq!(state.access_denied, vec![Browser::Edge]);
+
+    state.search = "rust".into();
+    state.selection.insert("3".into());
+    state.current = "chrome:Profile 1".into();
+    state.rail_filter = Some(Browser::Chrome);
+    state
+        .tab_memory
+        .insert(Browser::Chrome, "chrome:Profile 1".into());
+    state.open_sync_modal();
+    state.active_setup_account = Some("chrome:Profile 1".into());
+    state.history.push(HistEntry {
+        snapshots: Vec::new(),
+    });
+    state.future.push(HistEntry {
+        snapshots: Vec::new(),
+    });
+
+    // Repeated scans while Edge is still denied must not touch UI state.
+    assert!(!state.should_apply_access_recovery(&partial()));
+
+    let all_loaded: Vec<_> = loaded_accounts().into_iter().map(|a| a.loaded).collect();
+    let granted = WorkspaceSnapshot {
+        accounts: all_loaded,
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: Vec::new(),
+    };
+    assert!(state.should_apply_access_recovery(&granted));
+    state.apply_loaded_snapshot(granted);
+    assert_eq!(state.accounts.len(), 3);
+    assert_eq!(state.theme, Theme::Dark);
+    assert_eq!(state.search, "rust");
+    assert_eq!(state.current, "chrome:Profile 1");
+    assert_eq!(state.rail_filter, Some(Browser::Chrome));
+    assert!(state.selection.contains("3"));
+    assert!(matches!(state.modal, Some(Modal::Sync)));
+    assert_eq!(
+        state.active_setup_account.as_deref(),
+        Some("chrome:Profile 1")
+    );
+    assert_eq!(state.history.len(), 1);
+    assert_eq!(state.future.len(), 1);
+    assert_eq!(
+        state.tab_memory.get(&Browser::Chrome).map(String::as_str),
+        Some("chrome:Profile 1")
+    );
+}
+
+#[test]
+fn access_recovery_preserves_pending_live_sync_and_staged_tree() {
+    let mut state = AppState::initial_loading();
+    state.apply_loaded_snapshot(WorkspaceSnapshot {
+        accounts: Vec::new(),
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: vec![Browser::Chrome, Browser::Edge],
+    });
+    let chrome_loaded: Vec<_> = loaded_accounts()
+        .into_iter()
+        .filter(|a| a.loaded.info.browser == Browser::Chrome)
+        .map(|a| a.loaded)
+        .collect();
+    state.apply_loaded_snapshot(WorkspaceSnapshot {
+        accounts: chrome_loaded,
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: vec![Browser::Edge],
+    });
+
+    state.accounts[0].loaded.info.sync_enabled = true;
+    state.live_connected.insert("chrome:Default".into());
+    state.selection.insert("6".into());
+    state.delete_selected();
+    assert_eq!(state.pending_sync.len(), 1);
+    assert!(ops::find_node(state.accounts[0].staged.as_deref().unwrap(), "6").is_none());
+
+    let granted = WorkspaceSnapshot {
+        accounts: loaded_accounts().into_iter().map(|a| a.loaded).collect(),
+        running: markbay_core::guard::BrowserRunning::default(),
+        data_dir: PathBuf::from("C:/fixture/data"),
+        warnings: Vec::new(),
+        access_denied: Vec::new(),
+    };
+    state.apply_loaded_snapshot(granted);
+
+    assert_eq!(state.accounts.len(), 3);
+    assert_eq!(state.pending_sync.len(), 1);
+    assert_eq!(state.pending_sync[0].account_id, "chrome:Default");
+    assert!(ops::find_node(state.accounts[0].staged.as_deref().unwrap(), "6").is_none());
 }

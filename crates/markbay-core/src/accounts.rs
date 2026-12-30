@@ -256,6 +256,15 @@ pub fn secondary_bookmarks_path_for(primary: &Path) -> Option<PathBuf> {
 pub struct Discovery {
     pub accounts: Vec<AccountInfo>,
     pub warnings: Vec<String>,
+    pub access_denied: Vec<Browser>,
+}
+
+impl Discovery {
+    fn record_denial(&mut self, browser: Browser) {
+        if !self.access_denied.contains(&browser) {
+            self.access_denied.push(browser);
+        }
+    }
 }
 
 /// Resolve Chrome / Edge user-data roots for the current platform, honouring
@@ -359,8 +368,13 @@ pub fn discover_accounts(roots: &BrowserRoots) -> Discovery {
         let Some(root) = roots.root_for(browser) else {
             continue;
         };
-        if !root.is_dir() {
-            continue;
+        match root.metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                discovery.record_denial(browser);
+                continue;
+            }
+            _ => continue,
         }
         discover_for_browser(browser, root, &mut discovery);
     }
@@ -416,8 +430,8 @@ struct Candidate {
 }
 
 fn discover_for_browser(browser: Browser, root: &Path, out: &mut Discovery) {
-    let state = load_local_state(root, browser, &mut out.warnings);
-    let disk_dirs = scan_profile_dirs(root, browser, &mut out.warnings);
+    let state = load_local_state(root, browser, out);
+    let disk_dirs = scan_profile_dirs(root, browser, out);
 
     // Union: info_cache order first, then on-disk profile directories that
     // Local State does not know about (or all dirs when Local State is absent).
@@ -499,13 +513,17 @@ fn is_excluded_profile_dir(dir_name: &str) -> bool {
 /// Scan the root for directories that look like Chromium profiles. Used both
 /// to recover from a missing/broken `Local State` and to pick up directories
 /// that are not listed in `info_cache`.
-fn scan_profile_dirs(root: &Path, browser: Browser, warnings: &mut Vec<String>) -> Vec<String> {
+fn scan_profile_dirs(root: &Path, browser: Browser, out: &mut Discovery) -> Vec<String> {
     let mut dirs = Vec::new();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return dirs,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            out.record_denial(browser);
+            return dirs;
+        }
         Err(err) => {
-            warnings.push(format!(
+            out.warnings.push(format!(
                 "{}：无法读取用户数据目录（{}）：{err}",
                 browser.label(),
                 root.display()
@@ -517,7 +535,7 @@ fn scan_profile_dirs(root: &Path, browser: Browser, warnings: &mut Vec<String>) 
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
-                warnings.push(format!(
+                out.warnings.push(format!(
                     "{}：读取用户数据目录项失败（{}）：{err}",
                     browser.label(),
                     root.display()
@@ -548,13 +566,17 @@ fn scan_profile_dirs(root: &Path, browser: Browser, warnings: &mut Vec<String>) 
     dirs
 }
 
-fn load_local_state(root: &Path, browser: Browser, warnings: &mut Vec<String>) -> LocalStateData {
+fn load_local_state(root: &Path, browser: Browser, out: &mut Discovery) -> LocalStateData {
     let path = root.join("Local State");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return LocalStateData::default(),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            out.record_denial(browser);
+            return LocalStateData::default();
+        }
         Err(err) => {
-            warnings.push(format!(
+            out.warnings.push(format!(
                 "{}：无法读取 Local State（{}）：{err}",
                 browser.label(),
                 path.display()
@@ -563,9 +585,9 @@ fn load_local_state(root: &Path, browser: Browser, warnings: &mut Vec<String>) -
         }
     };
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) => parse_local_state(&value, browser, &path, warnings),
+        Ok(value) => parse_local_state(&value, browser, &path, &mut out.warnings),
         Err(err) => {
-            warnings.push(format!(
+            out.warnings.push(format!(
                 "{}：无法解析 Local State（{}）：{err}",
                 browser.label(),
                 path.display()
@@ -1016,5 +1038,19 @@ fn json_bool(value: &Value) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_denials_are_reported_once_per_browser() {
+        let mut discovery = Discovery::default();
+        discovery.record_denial(Browser::Chrome);
+        discovery.record_denial(Browser::Chrome);
+        discovery.record_denial(Browser::Edge);
+        assert_eq!(discovery.access_denied, Browser::ALL);
     }
 }

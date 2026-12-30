@@ -123,16 +123,16 @@ impl AppState {
                 self.pending_sync.retain(|req| req.account_id != account_id);
                 self.accounts[i].staged = self.accounts[i].loaded.file.as_ref().map(Arc::clone);
                 if account_id == self.current {
-                    self.selection.clear();
-                    self.focus = None;
-                    self.last_click = None;
-                    self.renaming = None;
+                    self.reset_row_interactions();
                     self.ensure_view_valid();
                 }
+                let needs_setup = self.accounts[i].needs_live_bridge()
+                    && !self.live_connected.contains(account_id);
+                let action = needs_setup.then(|| ToastAction::SetupAccount(account_id.to_owned()));
                 self.show_toast(
                     format!("同步到浏览器失败，已恢复原状态：{err}"),
                     ToastKind::Error,
-                    None,
+                    action,
                 );
             }
         }
@@ -182,6 +182,7 @@ impl AppState {
         self.accounts[i].loaded.file = Some(Arc::clone(&arc));
         self.accounts[i].staged = Some(arc);
         if account_id == self.current {
+            self.reset_row_interactions();
             self.ensure_view_valid();
         }
     }
@@ -231,14 +232,21 @@ impl AppState {
         }
     }
 
+    fn backup_error(&mut self, message: String) {
+        self.modal = Some(Modal::Backups(BackupsDialog {
+            error: Some(message),
+        }));
+    }
+
     pub fn review_backup(&mut self, id: &str) {
         let Some(backup) = self.backups.iter().find(|backup| backup.id == id) else {
-            if let Some(Modal::Backups(dialog)) = self.modal.as_mut() {
-                dialog.error = Some("找不到这条备份，请重新载入备份列表。".to_string());
-            }
+            self.backup_error("找不到这条备份，请重新载入备份列表。".into());
             return;
         };
         let Some(account) = self.backup_account_match(backup).filter(|a| a.editable()) else {
+            return;
+        };
+        let Some(expected) = account.staged.clone() else {
             return;
         };
         let t = crate::i18n::tr(self.lang);
@@ -253,43 +261,47 @@ impl AppState {
             ),
             confirm_label: t.restore_now.into(),
             // A background save can reorder the backup list during review.
-            action: ConfirmAction::RestoreBackup(Box::new(backup.clone())),
+            action: ConfirmAction::RestoreBackup {
+                backup: Box::new(backup.clone()),
+                account_id: account.id().to_owned(),
+                expected,
+            },
         }));
         self.after_render_js(js_focus_modal());
     }
 
-    pub(super) fn restore_backup(&mut self, backup: &BackupInfo) {
-        self.modal = Some(Modal::Backups(BackupsDialog { error: None }));
-        let snapshot = match service::load_backup_snapshot(backup) {
-            Ok(file) => file,
-            Err(err) => {
-                if let Some(Modal::Backups(dialog)) = self.modal.as_mut() {
-                    dialog.error = Some(format!("无法载入这条备份：{err}"));
-                }
-                return;
-            }
-        };
-        let Some(i) = self.accounts.iter().position(|a| {
-            self.is_account_editable(a)
-                && same_path(&a.loaded.info.bookmarks_path, &backup.source_path)
+    pub(super) fn restore_backup(
+        &mut self,
+        backup: &BackupInfo,
+        account_id: &str,
+        expected: &BookmarksFile,
+    ) {
+        let Some(i) = self.account_idx(account_id).filter(|&i| {
+            let account = &self.accounts[i];
+            account.editable()
+                && same_path(&account.loaded.info.bookmarks_path, &backup.source_path)
         }) else {
-            if let Some(Modal::Backups(dialog)) = self.modal.as_mut() {
-                dialog.error = Some("没有找到与这条备份对应的账号。".to_string());
-            }
+            self.backup_error("没有找到与这条备份对应的可编辑账号。".into());
             return;
         };
         let Some(before) = self.snap_at(i) else {
             return;
         };
+        if !ops::semantic_equal(&before, expected) {
+            self.backup_error("书签已变化，请重新确认恢复备份。".into());
+            return;
+        }
+        let snapshot = match service::load_backup_snapshot(backup) {
+            Ok(file) => file,
+            Err(err) => {
+                self.backup_error(format!("无法载入这条备份：{err}"));
+                return;
+            }
+        };
         let label = self.accounts[i].label();
         self.accounts[i].staged = Some(snapshot.into());
         self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.selection.clear();
-        self.focus = None;
-        self.last_click = None;
-        self.renaming = None;
-        self.menu = None;
-        self.drag = None;
+        self.reset_row_interactions();
         self.modal = None;
         self.queue_live_sync(i, BackupPolicy::Always);
         self.ensure_view_valid();

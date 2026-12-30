@@ -129,11 +129,12 @@ fn modal_account_switcher(
                 .as_ref()
                 .map(|avatar| avatar.data_url.clone());
             let synced = acct.loaded.info.sync_enabled;
+            let is_live = st.live_connected.contains(&id);
             let browser = acct.loaded.info.browser;
             let sub =
                 if acct.loaded.info.signed_in { acct.subtitle() } else { lang.account_subtitle_local(browser.label()) };
             let links = acct.link_count();
-            let ro = !st.is_account_editable(acct);
+            let ro = !acct.editable();
             let mut cls = String::from("switcher-row");
             if is_foc {
                 cls.push_str(" focused");
@@ -156,7 +157,9 @@ fn modal_account_switcher(
                     div { class: "switcher-info",
                         div { class: "switcher-name-line",
                             span { class: "switcher-name", {highlighted_text(&name, &query)} }
-                            if synced {
+                            if is_live {
+                                span { class: "sync-live-badge", "{t.live_sync}" }
+                            } else if synced {
                                 span { class: "switcher-sync-tag", title: "{t.sync_chip_title}",
                                     {icon("cloud", "xxs")}
                                     "{t.sync_chip_short}"
@@ -238,7 +241,13 @@ fn modal_account_switcher(
 
 // -- Copy to Many Modal ------------------------------------------------------
 
-fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetView) -> Element {
+fn copy_target_row(
+    st: &AppState,
+    mut state: Signal<AppState>,
+    view: &CopyTargetView,
+    mode: CopyMode,
+) -> Element {
+    let lang = st.lang;
     let t = tr(lang);
     let aid_chk = view.account_id.clone();
     let is_noop = view.checked && view.added + view.removed == 0;
@@ -258,11 +267,22 @@ fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetVie
         format!("{brow} · {email}")
     };
     let added = view.added;
+    let skipped = view.skipped;
     let color = view.avatar_color;
     let initial = view.avatar_initial.clone();
     let avatar_src = view.avatar_data_url.clone();
     let display_name = view.display_name.clone();
     let links = view.link_count;
+    let action_el = if view.needs_connection {
+        sync::account_bridge_action(
+            st,
+            state,
+            &view.account_id,
+            sync::BridgeActionScope::Required,
+        )
+    } else {
+        rsx! {}
+    };
 
     rsx! {
         div { class: "{cls}", key: "{view.account_id}",
@@ -281,9 +301,6 @@ fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetVie
                         div { class: "target-profile",
                             span { class: "target-name", "{display_name}" }
                             span { class: "target-links", "{lang.count_bookmarks(links)}" }
-                            if view.needs_connection {
-                                span { class: "sync-live-badge offline", "{t.live_disconnected}" }
-                            }
                         }
                         div { class: "target-email-line",
                             {browser_icon(view.browser, "xxs")}
@@ -291,11 +308,23 @@ fn copy_target_row(lang: Lang, mut state: Signal<AppState>, view: &CopyTargetVie
                         }
                     }
                 }
+                {action_el}
             }
             if checked {
                 div { class: "target-preview",
                     if is_noop {
-                        span { class: "diff-pill zero", "{t.copy_same}" }
+                        span { class: "diff-pill zero",
+                            if mode == CopyMode::Merge && skipped > 0 {
+                                "{t.copy_all_duplicates}"
+                            } else {
+                                "{t.copy_same}"
+                            }
+                        }
+                    } else if mode == CopyMode::Merge {
+                        span { class: "diff-pill add", "+{lang.count_items(added)}" }
+                        if skipped > 0 {
+                            span { class: "diff-pill skip", "{lang.copy_skipped(skipped)}" }
+                        }
                     } else {
                         span { class: "diff-pill skip", "{lang.count_items(view.removed)} → {lang.count_items(added)}" }
                     }
@@ -315,18 +344,32 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
         .find(|a| a.id() == dialog.source_account)
         .map(|a| a.label())
         .unwrap_or_default();
-    let title = match (st.current_account(), dialog.browser_filter) {
-        (Some(account), Some(to)) => format!(
-            "{} → {} · {}",
-            account.loaded.info.browser.label(),
-            to.label(),
-            t.copy_all
-        ),
-        _ => t.copy_all.to_owned(),
+    let title = if dialog.scope == CopyScope::Selection {
+        t.copy_selected_title.to_owned()
+    } else {
+        match (st.current_account(), dialog.browser_filter) {
+            (Some(account), Some(to)) => format!(
+                "{} → {} · {}",
+                account.loaded.info.browser.label(),
+                to.label(),
+                t.copy_all
+            ),
+            _ => t.copy_all.to_owned(),
+        }
     };
-    let links = dialog.tree().link_count();
-    let folders = dialog.tree().node_count() - dialog.tree().roots_in_order().len() - links;
-    let desc = rsx! { "{lang.count_bookmarks(links)} · {lang.count_folders(folders)}" };
+    let modal_sub = if dialog.scope == CopyScope::Selection {
+        t.copy_selected_sub
+    } else if dialog.mode == CopyMode::Merge {
+        t.copy_merge_modal_sub
+    } else {
+        t.copy_modal_sub
+    };
+    let (links, folders) = dialog.source_counts();
+    let desc = if folders > 0 {
+        rsx! { "{lang.count_bookmarks(links)} · {lang.count_folders(folders)}" }
+    } else {
+        rsx! { "{lang.count_bookmarks(links)}" }
+    };
     let note = dialog.note(lang);
     let total_targets = dialog.target_count(dialog.browser_filter);
     let show_filter = total_targets > 4;
@@ -349,11 +392,18 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
     let affected = all_views.iter().filter(|v| v.added + v.removed > 0).count();
     let waiting = all_views.iter().any(|v| v.checked && v.needs_connection);
     let can_copy = affected > 0 && !waiting;
-    let btn_label = t.live_apply_btn;
+    let btn_label = if dialog.mode == CopyMode::Merge {
+        t.copy_merge_btn
+    } else {
+        t.live_apply_btn
+    };
+    let mode = dialog.mode;
+    let scope = dialog.scope;
+    let target_root = dialog.target_root;
 
     let rows: Vec<Element> = views
         .iter()
-        .map(|v| copy_target_row(lang, state, v))
+        .map(|v| copy_target_row(st, state, v, mode))
         .collect();
 
     rsx! {
@@ -361,18 +411,52 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
             div {
                 class: "modal wide", role: "dialog", aria_modal: "true", aria_label: "{title}",
                 onclick: move |evt: MouseEvent| evt.stop_propagation(),
-                {modal_head(state, &title, t.copy_modal_sub)}
+                {modal_head(state, &title, modal_sub)}
                 div { class: "modal-body",
                     div { class: "copy-source",
                         {icon("copy", "sm")}
                         span { strong { "{source_label}" } " · " {desc} }
                     }
-                    div { class: "callout warn",
-                        {icon("warning", "xs")}
+                    if scope == CopyScope::WholeTree {
+                        div { class: "copy-mode-row",
+                            button {
+                                class: if mode == CopyMode::Merge { "copy-mode-pill active" } else { "copy-mode-pill" },
+                                r#type: "button",
+                                onclick: move |_| state.write().copy_set_mode(CopyMode::Merge),
+                                {icon("plus", "xs")}
+                                span { "{t.copy_mode_merge}" }
+                            }
+                            button {
+                                class: if mode == CopyMode::Replace { "copy-mode-pill danger active" } else { "copy-mode-pill" },
+                                r#type: "button",
+                                onclick: move |_| state.write().copy_set_mode(CopyMode::Replace),
+                                {icon("refresh", "xs")}
+                                span { "{t.copy_mode_replace}" }
+                            }
+                        }
+                    } else {
+                        div { class: "copy-mode-row",
+                            span { class: "copy-dest-label", "{t.target_folder}：" }
+                            button {
+                                class: if target_root == TargetRootRole::BookmarkBar { "chip-filter active" } else { "chip-filter" },
+                                r#type: "button",
+                                onclick: move |_| state.write().copy_set_target_root(TargetRootRole::BookmarkBar),
+                                "{t.root_bookmark_bar}"
+                            }
+                            button {
+                                class: if target_root == TargetRootRole::Other { "chip-filter active" } else { "chip-filter" },
+                                r#type: "button",
+                                onclick: move |_| state.write().copy_set_target_root(TargetRootRole::Other),
+                                "{t.root_other}"
+                            }
+                        }
+                    }
+                    div { class: if mode == CopyMode::Merge { "callout info" } else { "callout warn" },
+                        {icon(if mode == CopyMode::Merge { "info" } else { "warning" }, "xs")}
                         span { "{note}" }
                     }
-                    if waiting {
-                        {sync::bridge_setup(st)}
+                    if waiting || st.active_setup_account.is_some() {
+                        {sync::bridge_setup(st, state)}
                     }
                     {transfer::destination_tabs(lang, state, dialog)}
                     if show_filter {
@@ -410,6 +494,8 @@ fn modal_copy(st: &AppState, mut state: Signal<AppState>, dialog: &CopyDialog) -
                             span { class: "muted", "{t.copy_pick_target}" }
                         } else if !can_copy {
                             span { "{lang.selected_count(checked_count)}" }
+                        } else if mode == CopyMode::Merge {
+                            span { "{lang.selected_count(checked_count)} · +{lang.count_items(total_added)}" }
                         } else {
                             span { "{lang.selected_count(checked_count)} · {lang.count_items(total_removed)} → {lang.count_items(total_added)}" }
                         }
@@ -565,6 +651,12 @@ fn modal_edit_bookmark(
     let title = dialog.title.clone();
     let url = dialog.url.clone();
     let url_copy = url.clone();
+    let folder_id = dialog.folder_id.clone();
+    let options: Vec<(String, String, bool)> = dialog
+        .options
+        .iter()
+        .map(|o| (o.id.clone(), o.label.clone(), o.id == dialog.folder_id))
+        .collect();
     let folder_path = dialog.folder_path.clone();
     let added_date = dialog.added_date.clone();
     let error_el: Element = match &dialog.error {
@@ -614,6 +706,20 @@ fn modal_edit_bookmark(
                             }
                             {error_el}
                             div { class: "field-hint", "{t.url_hint}" }
+                        }
+                        if !options.is_empty() {
+                            div { class: "form-field",
+                                label { class: "field-label", r#for: "edit-bookmark-folder", "{t.folder_label}" }
+                                select {
+                                    id: "edit-bookmark-folder", class: "text-input", value: "{folder_id}",
+                                    onchange: move |evt: FormEvent| {
+                                        if let Some(Modal::EditBookmark(d)) = state.write().modal.as_mut() { d.folder_id = evt.value(); }
+                                    },
+                                    for opt in options {
+                                        option { value: "{opt.0}", selected: opt.2, "{opt.1}" }
+                                    }
+                                }
+                            }
                         }
                     }
                     div { class: "modal-foot",

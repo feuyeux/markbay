@@ -27,10 +27,12 @@ use dioxus::desktop::tao::window::Icon;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 
 fn main() {
-    // Start the loopback bridge before the window first reads browser profiles.
-    // The core server binds 127.0.0.1 only and provisions the local helper.
-    let snapshot = markbay_core::service::load_workspace();
-    if let Err(err) = live::start(&snapshot) {
+    // Start the loopback bridge before opening the window without touching
+    // browser profile directories yet. Scanning runs asynchronously once the
+    // native window is active (so macOS privacy prompts present cleanly and
+    // Windows/Linux startup never stalls before first paint).
+    let data_dir = markbay_core::fsutil::default_data_dir();
+    if let Err(err) = live::start(&data_dir) {
         eprintln!("MarkBay live sync unavailable: {err}");
     }
 

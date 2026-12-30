@@ -67,7 +67,7 @@ fn main_head(
 ) -> Element {
     let lang = st.lang;
     let t = tr(lang);
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
     let has_rows = !model.rows.is_empty();
     let density_icon = match st.density {
         Density::Comfortable => "density-compact",
@@ -98,17 +98,20 @@ fn main_head(
     let new_btn = if editable {
         rsx! {
             button {
-                class: "btn new-btn",
+                class: "btn sm soft",
                 r#type: "button",
-                title: "{t.new_bookmark} (Ctrl+N) / {t.new_folder} (Ctrl+Shift+N)",
-                onclick: move |evt: MouseEvent| {
-                    evt.stop_propagation();
-                    let p = evt.client_coordinates();
-                    state.write().open_new_menu(p.x - 165.0, p.y + 8.0);
-                },
-                {icon("plus", "sm")}
-                span { "{t.new_item}" }
-                {icon("chevron", "chev")}
+                title: "{t.new_bookmark} (Ctrl+N)",
+                onclick: move |_| state.write().open_new_bookmark(),
+                {icon("plus", "xs")}
+                span { "{t.new_bookmark}" }
+            }
+            button {
+                class: "btn sm",
+                r#type: "button",
+                title: "{t.new_folder} (Ctrl+Shift+N)",
+                onclick: move |_| state.write().create_new_folder(),
+                {icon("folder-plus", "xs")}
+                span { "{t.new_folder}" }
             }
         }
     } else {
@@ -180,11 +183,18 @@ fn main_head(
                     {density_btn}
                     if editable && extras_count > 0 {
                         button {
-                            class: if all_extras_selected { "btn sm soft active" } else { "btn sm soft" },
+                            class: if all_extras_selected { "btn sm active" } else { "btn sm" },
                             r#type: "button",
                             onclick: move |_| state.write().select_duplicate_extras(),
-                            {icon(if all_extras_selected { "check" } else { "sparkles" }, "xs")}
+                            {icon("check", "xs")}
                             span { "{lang.select_dup_extras_btn(extras_count, all_extras_selected)}" }
+                        }
+                        button {
+                            class: "btn sm primary",
+                            r#type: "button",
+                            onclick: move |_| state.write().cleanup_duplicate_extras(),
+                            {icon("sparkles", "xs")}
+                            span { "{lang.cleanup_dup_extras_btn(extras_count)}" }
                         }
                     }
                 }
@@ -201,11 +211,18 @@ fn main_head(
                 {density_btn}
                 if editable && has_rows {
                     button {
-                        class: "btn sm soft",
+                        class: "btn sm",
                         r#type: "button",
                         onclick: move |_| state.write().toggle_select_all(),
                         {icon("check", "xs")}
                         span { "{t.select_all_empty}" }
+                    }
+                    button {
+                        class: "btn sm primary",
+                        r#type: "button",
+                        onclick: move |_| state.write().cleanup_empty_folders(),
+                        {icon("sparkles", "xs")}
+                        span { "{lang.cleanup_empty_folders_btn(model.rows.len())}" }
                     }
                 }
             }
@@ -369,7 +386,7 @@ pub(super) fn main_area(
     ) else {
         return main_unavailable(state, account);
     };
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
     let head = main_head(st, state, account, model);
     let toolbar = list_toolbar(st, state, model, editable);
     let list = list_view(st, state, account, model, data, list_window);
@@ -380,23 +397,29 @@ pub(super) fn main_area(
         rsx! {}
     };
 
-    let warn_el: Element = if !st.warnings.is_empty() && !st.warnings_dismissed {
-        let warnings: Vec<String> = st.warnings.clone();
-        rsx! {
-            div { class: "warn-banner",
-                {icon("warning", "sm")}
-                div { class: "warn-banner-main",
-                    for w in warnings { div { "{w}" } }
-                }
-                button { class: "warn-banner-close", r#type: "button", aria_label: "关闭提示",
-                    onclick: move |_| { state.write().warnings_dismissed = true; },
-                    {icon("close", "xs")}
+    let warn_el: Element =
+        if (!st.warnings.is_empty() || !st.access_denied.is_empty()) && !st.warnings_dismissed {
+            let warnings: Vec<String> = st.warnings.clone();
+            let t = tr(st.lang);
+            rsx! {
+                div { class: "warn-banner",
+                    {icon("warning", "sm")}
+                    div { class: "warn-banner-main",
+                        if !st.access_denied.is_empty() {
+                            div { "{t.browser_access}" }
+                            {super::navigation::access_notice(st, state)}
+                        }
+                        for w in warnings { div { "{w}" } }
+                    }
+                    button { class: "warn-banner-close", r#type: "button", aria_label: "关闭提示",
+                        onclick: move |_| { state.write().warnings_dismissed = true; },
+                        {icon("close", "xs")}
+                    }
                 }
             }
-        }
-    } else {
-        rsx! {}
-    };
+        } else {
+            rsx! {}
+        };
 
     let scroll_cls = if has_selection {
         "list-scroll has-selection"
@@ -439,7 +462,7 @@ fn empty_state(
 ) -> Element {
     let lang = st.lang;
     let t = tr(lang);
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
     let (icon_name, title, text): (&'static str, String, String) = match model.kind {
         ListKind::Folder => (
             "folder",
@@ -503,7 +526,7 @@ fn list_view(
     data: Memo<SharedListData>,
     list_window: Signal<VirtualWindow>,
 ) -> Element {
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
     let show_meta = matches!(
         model.kind,
         ListKind::All | ListKind::Duplicates | ListKind::Empty | ListKind::Search
@@ -735,6 +758,7 @@ fn dup_group_card(
 ) -> Element {
     let url = group.url.clone();
     let url_btn = url.clone();
+    let url_clean = url.clone();
     let pretty = ops::pretty_url(&url);
     let count = group.rows.len();
     let all_extras_sel = group.rows.len() > 1
@@ -759,6 +783,12 @@ fn dup_group_card(
                         r#type: "button",
                         onclick: move |_| state.write().select_group_extras(&url_btn),
                         if all_extras_sel { "{t.dup_unselect_extras}" } else { "{t.dup_select_extras}" }
+                    }
+                    button {
+                        class: "dup-clean-btn",
+                        r#type: "button",
+                        onclick: move |_| state.write().cleanup_group_extras(&url_clean),
+                        "{t.dup_clean_group}"
                     }
                 }
             }
@@ -877,8 +907,9 @@ fn row_view(
     let c_reveal = id.clone();
     let c_open = id.clone();
     let c_edit = id.clone();
-    let c_copy_to = id.clone();
-    let c_url_copy = url_value.clone();
+    let c_move = id.clone();
+    let c_copy = id.clone();
+    let c_del = id.clone();
     let c_key = id;
     let rename_value = renaming_value.unwrap_or_default();
     let can_open_url =
@@ -971,6 +1002,10 @@ fn row_view(
                 }
             }
 
+            if can_reorder {
+                span { class: "drag-grip", aria_hidden: "true", {icon("grip", "xs")} }
+            }
+
             button {
                 class: "check",
                 r#type: "button",
@@ -1051,24 +1086,16 @@ fn row_view(
                     }
                 }
                 div { class: "row-hover-actions",
-                    if can_open_url {
+                    if can_open_url || is_folder {
                         button {
-                            class: "row-act", r#type: "button", title: "{t.open_link} (Enter)", aria_label: "{t.open_link}",
+                            class: "row-act", r#type: "button",
+                            title: if is_folder { t.open_folder } else { t.open_link },
+                            aria_label: if is_folder { t.open_folder } else { t.open_link },
                             onclick: move |evt: MouseEvent| {
                                 evt.stop_propagation();
                                 state.write().open_entry(&c_open);
                             },
-                            {icon("external", "xs")}
-                        }
-                    }
-                    if !is_folder && !url_value.is_empty() {
-                        button {
-                            class: "row-act", r#type: "button", title: "{t.copy_url} (Ctrl+C)", aria_label: "{t.copy_url}",
-                            onclick: move |evt: MouseEvent| {
-                                evt.stop_propagation();
-                                state.write().copy_url(&c_url_copy);
-                            },
-                            {icon("link", "xs")}
+                            {icon(if is_folder { "open" } else { "external" }, "xs")}
                         }
                     }
                     if editable {
@@ -1086,14 +1113,34 @@ fn row_view(
                             },
                             {icon("edit", "xs")}
                         }
+                        button {
+                            class: "row-act", r#type: "button",
+                            title: "{t.move_to}", aria_label: "{t.move_to}",
+                            onclick: move |evt: MouseEvent| {
+                                evt.stop_propagation();
+                                state.write().open_move_dialog_for(std::slice::from_ref(&c_move));
+                            },
+                            {icon("move", "xs")}
+                        }
                     }
                     button {
                         class: "row-act", r#type: "button", title: "{t.copy_to_others}", aria_label: "{t.copy_to_others}",
                         onclick: move |evt: MouseEvent| {
                             evt.stop_propagation();
-                            state.write().open_copy_dialog_for(std::slice::from_ref(&c_copy_to));
+                            state.write().open_copy_for_ids(std::slice::from_ref(&c_copy));
                         },
                         {icon("copy", "xs")}
+                    }
+                    if editable {
+                        button {
+                            class: "row-act danger", r#type: "button",
+                            title: "{t.delete}", aria_label: "{t.delete}",
+                            onclick: move |evt: MouseEvent| {
+                                evt.stop_propagation();
+                                state.write().delete_ids(std::slice::from_ref(&c_del));
+                            },
+                            {icon("trash", "xs")}
+                        }
                     }
                     button {
                         class: "row-act", r#type: "button", aria_label: "{t.more_menu}", title: "{t.more_menu}",
@@ -1119,7 +1166,7 @@ fn floating_action_bar(
     let lang = st.lang;
     let t = tr(lang);
     let selected = st.selection.len();
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
     let has_links = st.top_selected().iter().any(|r| !r.is_folder);
     let cleanup_mode = matches!(kind, ListKind::Duplicates | ListKind::Empty);
 
@@ -1152,7 +1199,7 @@ fn floating_action_bar(
                         class: if cleanup_mode { "pill-btn" } else { "pill-btn accent" },
                         r#type: "button",
                         title: "{t.copy_to_others} (Ctrl+Shift+C)",
-                        onclick: move |_| state.write().open_copy_dialog(),
+                        onclick: move |_| state.write().open_copy_selected(),
                         {icon("copy", "xs")}
                         span { "{t.copy_to_others}" }
                     }

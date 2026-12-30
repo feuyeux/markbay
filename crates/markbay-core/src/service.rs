@@ -46,6 +46,7 @@ pub struct WorkspaceSnapshot {
     pub running: BrowserRunning,
     pub data_dir: PathBuf,
     pub warnings: Vec<String>,
+    pub access_denied: Vec<Browser>,
 }
 
 /// One account's staged file to persist.
@@ -98,7 +99,7 @@ pub fn load_workspace_from(roots: &BrowserRoots, data_dir: &Path) -> WorkspaceSn
     let mut warnings = discovery.warnings;
     let accounts: Vec<_> = discovery.accounts.into_iter().map(load_account).collect();
 
-    if accounts.is_empty() {
+    if accounts.is_empty() && discovery.access_denied.is_empty() {
         warnings.push(
             "没有发现 Chrome / Edge 已加载账号。请确认浏览器已安装并至少打开过一次。".to_string(),
         );
@@ -109,6 +110,7 @@ pub fn load_workspace_from(roots: &BrowserRoots, data_dir: &Path) -> WorkspaceSn
         running: browser_running(),
         data_dir: data_dir.to_path_buf(),
         warnings,
+        access_denied: discovery.access_denied,
     }
 }
 

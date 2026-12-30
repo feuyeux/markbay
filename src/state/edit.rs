@@ -79,8 +79,7 @@ impl AppState {
             self.after_render_js(js_focus_root());
             return;
         };
-        if !self.is_account_editable(&self.accounts[i]) {
-            self.ensure_editable_current();
+        if !self.ensure_editable_current() {
             self.after_render_js(js_focus_root());
             return;
         }
@@ -114,8 +113,7 @@ impl AppState {
         if !changed {
             return;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        self.record_edit(i, before);
         self.ensure_view_valid();
         self.after_render_js(format!("{} {}", js_focus_root(), js_scroll_focus()));
     }
@@ -160,8 +158,7 @@ impl AppState {
         if removed == 0 {
             return;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        self.record_edit(i, before);
         self.selection.clear();
         self.focus = None;
         self.last_click = None;
@@ -243,8 +240,7 @@ impl AppState {
         if !inserted {
             return;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
-        self.queue_live_sync(i, BackupPolicy::Throttled);
+        self.record_edit(i, before);
         self.search.clear();
         self.accounts[i].view = View::Folder(folder_id.to_string());
         self.selection.clear();
@@ -314,9 +310,8 @@ impl AppState {
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.is_account_editable(&self.accounts[i]) {
+        if !self.ensure_editable_current() {
             self.modal = None;
-            self.ensure_editable_current();
             return;
         }
         let folder_ok = self.accounts[i]
@@ -361,12 +356,11 @@ impl AppState {
         if !inserted {
             return;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.record_edit(i, before);
         self.selection.clear();
         self.focus = None;
         self.last_click = None;
         self.modal = None;
-        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.after_render_js(format!("{} {}", js_scroll_bottom(), js_focus_root()));
         self.show_toast(
             format!("已添加“{title}”并实时同步到浏览器。"),
@@ -395,11 +389,19 @@ impl AppState {
         let url = row.url.clone().unwrap_or_default();
         let folder_path = row.folder_path_text();
         let added_date = format_chromium_date(row.date_added.as_deref());
+        let original_folder_id = row
+            .parent_id
+            .clone()
+            .unwrap_or_else(|| file.roots.bookmark_bar.id.clone());
+        let options = folder_options(&index);
         self.menu = None;
         self.modal = Some(Modal::EditBookmark(EditBookmarkDialog {
             id: id.to_string(),
             title,
             url,
+            folder_id: original_folder_id.clone(),
+            original_folder_id,
+            options,
             folder_path,
             added_date,
             error: None,
@@ -430,9 +432,8 @@ impl AppState {
         let Some(i) = self.current_index() else {
             return;
         };
-        if !self.is_account_editable(&self.accounts[i]) {
+        if !self.ensure_editable_current() {
             self.modal = None;
-            self.ensure_editable_current();
             return;
         }
         let previous = self.accounts[i]
@@ -444,7 +445,13 @@ impl AppState {
             self.modal = None;
             return;
         };
-        if prev_title == new_title && prev_url == new_url {
+        let moved_folder = dialog.folder_id != dialog.original_folder_id
+            && self.accounts[i]
+                .staged
+                .as_deref()
+                .and_then(|f| ops::find_folder(f, &dialog.folder_id))
+                .is_some();
+        if prev_title == new_title && prev_url == new_url && !moved_folder {
             self.modal = None;
             self.after_render_js(js_focus_root());
             return;
@@ -459,19 +466,80 @@ impl AppState {
                 node.url = Some(new_url);
                 changed = true;
             }
+            if changed && moved_folder {
+                if let Some(node) = Self::remove_node_from_file(file, &dialog.id) {
+                    if let Some(target_folder) = ops::find_folder_mut(file, &dialog.folder_id) {
+                        target_folder.children.push(node);
+                    }
+                }
+            }
         }
         if !changed {
             self.modal = None;
             return;
         }
-        self.push_history(vec![(self.accounts[i].id().to_string(), before)]);
+        self.record_edit(i, before);
+        if moved_folder {
+            self.expand_folder(&dialog.folder_id);
+        }
         self.modal = None;
-        self.queue_live_sync(i, BackupPolicy::Throttled);
         self.after_render_js(format!("{} {}", js_focus_root(), js_scroll_focus()));
         self.show_toast(
             "书签已更新并实时同步到浏览器。",
             ToastKind::Success,
             Some(ToastAction::Undo),
         );
+    }
+
+    /// One-click safe cleanup: delete all extra duplicate copies (keeping the 1st in each group).
+    pub fn cleanup_duplicate_extras(&mut self) {
+        let Some((_, model)) = self.current_visible() else {
+            return;
+        };
+        if model.kind != ListKind::Duplicates {
+            return;
+        }
+        let extra_ids: Vec<String> = model
+            .groups
+            .iter()
+            .flat_map(|g| g.rows.iter().skip(1).map(|r| r.id.clone()))
+            .collect();
+        if extra_ids.is_empty() {
+            return;
+        }
+        self.delete_ids(&extra_ids);
+    }
+
+    /// One-click safe cleanup for a single duplicate URL group (keeps the 1st copy).
+    pub fn cleanup_group_extras(&mut self, canonical_url: &str) {
+        let Some((_, model)) = self.current_visible() else {
+            return;
+        };
+        if model.kind != ListKind::Duplicates {
+            return;
+        }
+        let Some(group) = model.groups.iter().find(|g| g.url == canonical_url) else {
+            return;
+        };
+        let extra_ids: Vec<String> = group.rows.iter().skip(1).map(|r| r.id.clone()).collect();
+        if extra_ids.is_empty() {
+            return;
+        }
+        self.delete_ids(&extra_ids);
+    }
+
+    /// One-click safe cleanup: delete all non-root empty folders in the current account.
+    pub fn cleanup_empty_folders(&mut self) {
+        let Some(file) = self
+            .current_account()
+            .and_then(|account| account.staged.as_deref())
+        else {
+            return;
+        };
+        let empty_ids = ops::empty_folder_ids(file);
+        if empty_ids.is_empty() {
+            return;
+        }
+        self.delete_ids(&empty_ids);
     }
 }

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod bridge_setup;
 pub mod codec;
 pub mod fsutil;
 pub mod guard;

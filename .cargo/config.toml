@@ -3,3 +3,7 @@
 # Remove this file once `sudo apt-get install -y libxdo-dev` is done.
 [env]
 LIBRARY_PATH = "/home/hanl5/.local/lib"
+
+# Launch the GUI through Launch Services with its own macOS privacy identity.
+[target.'cfg(target_os = "macos")']
+runner = "scripts/run-macos.sh"

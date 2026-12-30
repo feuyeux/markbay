@@ -70,7 +70,7 @@ fn run_row_action(mut state: Signal<AppState>, action: RowAction) {
         RowAction::CopyUrl => s.copy_selected_urls(),
         RowAction::Rename => s.menu_rename_selected(),
         RowAction::EditBookmark => s.menu_edit_selected(),
-        RowAction::Copy => s.open_copy_dialog(),
+        RowAction::Copy => s.open_copy_selected(),
         RowAction::Move => s.open_move_dialog(),
         RowAction::Delete => s.menu_delete_selected(),
     }
@@ -290,30 +290,6 @@ pub(super) fn menu_layer(st: &AppState, mut state: Signal<AppState>) -> Element 
                 }
             }
         }
-        MenuKind::New => {
-            let style = format!(
-                "left: min({x}px, calc(100vw - 230px)); top: min({y}px, calc(100vh - 140px));"
-            );
-            rsx! {
-                div { class: "menu-backdrop", onclick: move |_| state.write().close_menu() }
-                div { class: "context-menu", role: "menu", style: "{style}",
-                    button {
-                        class: "menu-item", r#type: "button",
-                        onclick: move |_| { state.write().close_menu(); state.write().open_new_bookmark(); },
-                        {icon("bookmark", "sm")}
-                        span { class: "menu-label", "{t.new_bookmark}" }
-                        span { class: "menu-shortcut", "Ctrl N" }
-                    }
-                    button {
-                        class: "menu-item", r#type: "button",
-                        onclick: move |_| { state.write().close_menu(); state.write().create_new_folder(); },
-                        {icon("folder-plus", "sm")}
-                        span { class: "menu-label", "{t.new_folder}" }
-                        span { class: "menu-shortcut", "Ctrl Shift N" }
-                    }
-                }
-            }
-        }
         MenuKind::Folder(folder_id) => {
             let fid = folder_id.clone();
             let style = format!(
@@ -330,8 +306,8 @@ pub(super) fn menu_layer(st: &AppState, mut state: Signal<AppState>) -> Element 
             let fid_new_bm = fid.clone();
             let fid_new_dir = fid.clone();
             let fid_ren = fid.clone();
-            let fid_copy = fid.clone();
             let fid_move = fid.clone();
+            let fid_copy = fid.clone();
             let fid_del = fid;
             rsx! {
                 div { class: "menu-backdrop", onclick: move |_| state.write().close_menu() }
@@ -371,7 +347,11 @@ pub(super) fn menu_layer(st: &AppState, mut state: Signal<AppState>) -> Element 
                         }
                         button {
                             class: "menu-item", r#type: "button",
-                            onclick: move |_| { state.write().close_menu(); state.write().open_copy_dialog_for(std::slice::from_ref(&fid_copy)); },
+                            onclick: move |_| {
+                                let mut s = state.write();
+                                s.close_menu();
+                                s.open_copy_for_ids(std::slice::from_ref(&fid_copy));
+                            },
                             {icon("copy", "sm")}
                             span { class: "menu-label", "{t.copy_to_others}" }
                         }
@@ -451,14 +431,26 @@ pub(super) fn toast_view(st: &AppState, mut state: Signal<AppState>) -> Element 
         ToastKind::Info => "info",
     };
     let text = toast.text.clone();
-    let has_action = toast.action.is_some();
+    let t = tr(st.lang);
+    let action_label: Option<&'static str> = match &toast.action {
+        Some(ToastAction::Undo) => Some(t.undo),
+        Some(ToastAction::SetupAccount(aid)) => {
+            use markbay_core::bridge_setup::ProfileExtensionState;
+            match st.bridge_probe(aid).extension {
+                ProfileExtensionState::Installed => Some(t.bridge_connect_btn),
+                ProfileExtensionState::Disabled => Some(t.bridge_enable_btn),
+                ProfileExtensionState::PathMismatch => Some(t.bridge_reinstall_btn),
+                ProfileExtensionState::NotInstalled => Some(t.bridge_install_btn),
+            }
+        }
+        None => None,
+    };
     let toast_id = toast.id;
     let layer_cls = if !st.selection.is_empty() {
         "toast-layer above-pill"
     } else {
         "toast-layer"
     };
-    let t = tr(st.lang);
     rsx! {
         div { class: "{layer_cls}", aria_live: "polite",
             div {
@@ -467,8 +459,8 @@ pub(super) fn toast_view(st: &AppState, mut state: Signal<AppState>) -> Element 
                 role: if toast.kind == ToastKind::Error { "alert" } else { "status" },
                 {icon(icon_name, "sm")}
                 span { "{text}" }
-                if has_action {
-                    button { class: "toast-action", r#type: "button", onclick: move |_| state.write().toast_action(), "{t.undo}" }
+                if let Some(label) = action_label {
+                    button { class: "toast-action", r#type: "button", onclick: move |_| state.write().toast_action(), "{label}" }
                 }
                 button { class: "toast-close", r#type: "button", aria_label: "{t.close}", onclick: move |_| state.write().close_toast(),
                     {icon("close", "xs")}

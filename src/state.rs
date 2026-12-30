@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use markbay_core::accounts::AccountInfo;
+use markbay_core::bridge_setup::ProfileBridgeProbe;
 use markbay_core::fsutil::BackupInfo;
-use markbay_core::live_bridge::BookmarkScope;
 use markbay_core::model::{BookmarkNode, BookmarksFile, Browser};
 use markbay_core::ops;
 use markbay_core::service::{self, LoadedAccount, WorkspaceSnapshot};
@@ -21,10 +21,12 @@ use crate::i18n::Lang;
 use crate::live::BackupPolicy;
 
 mod accounts;
+mod bridge;
 mod copy;
 mod display;
 mod edit;
 mod history;
+mod models;
 mod movement;
 mod save;
 mod search;
@@ -34,7 +36,12 @@ mod tests;
 
 pub use copy::*;
 pub use display::*;
+pub use models::*;
 pub use search::*;
+
+fn account_is_loadable(account: &LoadedAccount) -> bool {
+    account.file.is_some() && account.error.is_none() && !account.read_only
+}
 
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -84,46 +91,8 @@ fn js_copy_clipboard(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Preferences, account state, dialogs & drag-drop models
+// Account state & undo history
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Theme {
-    Light,
-    Dark,
-}
-
-impl Theme {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Theme::Light => "light",
-            Theme::Dark => "dark",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Density {
-    Comfortable,
-    Compact,
-}
-
-impl Density {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Density::Comfortable => "comfortable",
-            Density::Compact => "compact",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum View {
-    All,
-    Duplicates,
-    Empty,
-    Folder(String),
-}
 
 #[derive(Clone)]
 pub struct AccountState {
@@ -189,157 +158,18 @@ impl AccountState {
 }
 
 #[derive(Clone)]
-struct AcctSnap {
-    file: Arc<BookmarksFile>,
-}
-
-#[derive(Clone)]
-pub struct SyncRequest {
-    pub account_id: String,
-    pub browser: Browser,
-    pub edit_seq: u64,
-    pub scope: BookmarkScope,
-    pub requires_live: bool,
-    pub bookmarks_path: PathBuf,
-    pub baseline_sha256: Option<String>,
-    pub base_file: Option<Arc<BookmarksFile>>,
-    pub desired: Arc<BookmarksFile>,
-    pub backup_policy: BackupPolicy,
-}
-
-#[derive(Clone)]
 pub struct HistEntry {
-    snapshots: Vec<(String, AcctSnap)>,
-}
-
-#[derive(Clone)]
-pub struct RenameState {
-    pub id: String,
-    pub value: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ToastKind {
-    Info,
-    Error,
-    Success,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ToastAction {
-    Undo,
-}
-
-#[derive(Clone)]
-pub struct Toast {
-    pub id: u64,
-    pub text: String,
-    pub kind: ToastKind,
-    pub action: Option<ToastAction>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DropPosition {
-    Before,
-    Inside,
-    After,
-}
-
-#[derive(Clone, Debug)]
-pub struct DragState {
-    pub ids: Vec<String>,
-    pub hover: Option<(String, DropPosition)>,
-}
-
-#[derive(Clone)]
-pub struct MoveDialog {
-    pub account_id: String,
-    pub ids: Vec<String>,
-    pub target_folder_id: String,
-    pub options: Vec<FolderOption>,
-}
-
-#[derive(Clone)]
-pub struct NewBookmarkDialog {
-    pub folder_id: String,
-    pub options: Vec<FolderOption>,
-    pub title: String,
-    pub url: String,
-    pub error: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct EditBookmarkDialog {
-    pub id: String,
-    pub title: String,
-    pub url: String,
-    pub folder_path: String,
-    pub added_date: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct BackupsDialog {
-    pub error: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct AccountSwitcherDialog {
-    pub query: String,
-    pub focused: usize,
-    pub browser_filter: Option<Browser>,
-}
-
-#[derive(Clone)]
-pub struct ConfirmDialog {
-    pub title: String,
-    pub body: String,
-    pub confirm_label: String,
-    pub action: ConfirmAction,
-}
-
-#[derive(Clone)]
-pub enum ConfirmAction {
-    ReplaceBookmarks(Box<CopyDialog>),
-    RestoreBackup(Box<BackupInfo>),
-}
-
-#[derive(Clone)]
-pub enum Modal {
-    Copy(CopyDialog),
-    Move(MoveDialog),
-    NewBookmark(NewBookmarkDialog),
-    EditBookmark(EditBookmarkDialog),
-    Backups(BackupsDialog),
-    AccountSwitcher(AccountSwitcherDialog),
-    Help,
-    Sync,
-    Confirm(ConfirmDialog),
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum MenuKind {
-    New,
-    Row,
-    Folder(String),
-    Language,
-    TopMore,
-}
-
-#[derive(Clone)]
-pub struct MenuState {
-    pub kind: MenuKind,
-    pub x: f64,
-    pub y: f64,
+    snapshots: Vec<(String, Arc<BookmarksFile>)>,
 }
 
 /// Everything the desktop workbench needs. One `Signal<AppState>` owns all of
 /// it; the UI is a pure function of this state.
 pub struct AppState {
+    pub loading: bool,
     pub accounts: Vec<AccountState>,
     pub current: String,
-    /// Rail browser filter: Chrome or Edge (matches the active account by default).
-    pub rail_filter: Browser,
+    /// Rail browser filter: `None` shows all browsers so switching & cross-browser drag take 1 click.
+    pub rail_filter: Option<Browser>,
     /// Last selected account id per browser, so browser filter switching restores context.
     tab_memory: HashMap<Browser, String>,
     pub hide_empty_accounts: bool,
@@ -358,12 +188,20 @@ pub struct AppState {
     /// Accounts whose live browser bridge is currently connected. Edits on
     /// these accounts are pushed straight to `chrome.bookmarks`.
     pub live_connected: HashSet<String>,
+    /// Accounts whose connected extension is older than the provisioned bundle
+    /// and must be reloaded before live sync can resume.
+    pub bridge_outdated: HashSet<String>,
     pub live_error: Option<String>,
+    /// Read-only per-account probe of local extension installation & Developer Mode.
+    pub bridge_probes: HashMap<String, ProfileBridgeProbe>,
+    /// Account currently walking through the guided one-click plugin setup card.
+    pub active_setup_account: Option<String>,
     pub pending_sync: Vec<SyncRequest>,
     pub sync_tick: u64,
     /// Refresh profile identities and request browser snapshots after each scan.
     pub hints_epoch: u64,
     pub warnings: Vec<String>,
+    pub access_denied: Vec<Browser>,
     pub warnings_dismissed: bool,
     pub history: Vec<HistEntry>,
     pub future: Vec<HistEntry>,
@@ -378,16 +216,58 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn load() -> Self {
-        let snapshot = service::load_workspace();
-        Self::from_snapshot(snapshot)
+    /// Non-blocking startup placeholder before the background workspace scan
+    /// runs. Never touches browser profile directories so the native window
+    /// appears immediately on macOS, Windows, and Linux.
+    pub fn initial_loading() -> Self {
+        Self {
+            loading: true,
+            accounts: Vec::new(),
+            current: String::new(),
+            rail_filter: None,
+            tab_memory: HashMap::new(),
+            hide_empty_accounts: false,
+            theme: Theme::Light,
+            density: Density::Comfortable,
+            lang: Lang::Zh,
+            search: String::new(),
+            selection: HashSet::new(),
+            focus: None,
+            last_click: None,
+            renaming: None,
+            modal: None,
+            menu: None,
+            drag: None,
+            data_dir: markbay_core::fsutil::default_data_dir(),
+            live_connected: crate::live::connected_accounts(),
+            bridge_outdated: crate::live::outdated_accounts(),
+            live_error: crate::live::start_error(),
+            bridge_probes: HashMap::new(),
+            active_setup_account: None,
+            pending_sync: Vec::new(),
+            sync_tick: 0,
+            hints_epoch: 0,
+            warnings: Vec::new(),
+            access_denied: Vec::new(),
+            warnings_dismissed: false,
+            history: Vec::new(),
+            future: Vec::new(),
+            toast: None,
+            toast_expires: None,
+            toast_seq: 0,
+            backups: Vec::new(),
+            backups_error: None,
+            search_focused: false,
+            fx_tick: 0,
+            fx_js: String::new(),
+        }
     }
 
     pub fn from_snapshot(snapshot: WorkspaceSnapshot) -> Self {
         let accounts: Vec<AccountState> = snapshot
             .accounts
             .into_iter()
-            .filter(|a| a.file.is_some() && a.error.is_none() && !a.read_only)
+            .filter(account_is_loadable)
             .map(AccountState::new)
             .collect();
         let current = accounts
@@ -400,14 +280,28 @@ impl AppState {
                 .entry(account.loaded.info.browser)
                 .or_insert_with(|| account.id().to_string());
         }
-        let default_browser = accounts
-            .first()
-            .map(|a| a.loaded.info.browser)
-            .unwrap_or(Browser::Chrome);
+        let has_chrome = accounts
+            .iter()
+            .any(|a| a.loaded.info.browser == Browser::Chrome);
+        let has_edge = accounts
+            .iter()
+            .any(|a| a.loaded.info.browser == Browser::Edge);
+        let default_filter = if has_chrome && has_edge {
+            None
+        } else {
+            accounts.first().map(|a| a.loaded.info.browser)
+        };
+        let bridge_probes = crate::live::probe_all_accounts(
+            accounts
+                .iter()
+                .map(|a| (a.id(), a.loaded.info.profile_dir.as_path())),
+            &snapshot.data_dir,
+        );
         let mut state = Self {
+            loading: false,
             accounts,
             current,
-            rail_filter: default_browser,
+            rail_filter: default_filter,
             tab_memory,
             hide_empty_accounts: false,
             theme: Theme::Light,
@@ -423,11 +317,15 @@ impl AppState {
             drag: None,
             data_dir: snapshot.data_dir,
             live_connected: crate::live::connected_accounts(),
+            bridge_outdated: crate::live::outdated_accounts(),
             live_error: crate::live::start_error(),
+            bridge_probes,
+            active_setup_account: None,
             pending_sync: Vec::new(),
             sync_tick: 0,
             hints_epoch: 1,
             warnings: snapshot.warnings,
+            access_denied: snapshot.access_denied,
             warnings_dismissed: false,
             history: Vec::new(),
             future: Vec::new(),
@@ -533,16 +431,20 @@ impl AppState {
     }
 
     pub fn toast_action(&mut self) {
-        let action = self.toast.as_ref().and_then(|t| t.action);
-        self.close_toast();
+        let action = self.toast.take().and_then(|t| t.action);
+        self.toast_expires = None;
         match action {
             Some(ToastAction::Undo) => self.undo(),
+            Some(ToastAction::SetupAccount(account_id)) => {
+                self.connect_or_install_bridge(&account_id);
+            }
             None => {}
         }
     }
 
     pub fn close_modal(&mut self) {
         self.modal = None;
+        self.active_setup_account = None;
         self.after_render_js(js_focus_root());
     }
 
@@ -574,7 +476,187 @@ impl AppState {
         };
         match dialog.action {
             ConfirmAction::ReplaceBookmarks(copy) => self.apply_copy(*copy),
-            ConfirmAction::RestoreBackup(backup) => self.restore_backup(&backup),
+            ConfirmAction::RestoreBackup {
+                backup,
+                account_id,
+                expected,
+            } => self.restore_backup(&backup, &account_id, &expected),
+        }
+    }
+
+    /// Whether a background access-recovery scan changes anything the user can
+    /// see. A still-denied browser must not trigger repeated full state resets.
+    pub fn should_apply_access_recovery(&self, snapshot: &WorkspaceSnapshot) -> bool {
+        if self.loading {
+            return false;
+        }
+        let gained_accounts =
+            self.accounts.is_empty() && snapshot.accounts.iter().any(account_is_loadable);
+        let access_changed = snapshot.access_denied != self.access_denied;
+        gained_accounts || access_changed
+    }
+
+    /// Apply an asynchronously loaded workspace snapshot (initial startup scan
+    /// or automatic recovery after browser-data permissions are granted).
+    pub fn apply_loaded_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+        let was_loading = self.loading;
+        let was_denied = !self.access_denied.is_empty();
+        let previous_theme = self.theme;
+        let previous_density = self.density;
+        let previous_lang = self.lang;
+        let previous_hide_empty = self.hide_empty_accounts;
+        let previous_sync_tick = self.sync_tick;
+        let previous_fx_tick = self.fx_tick;
+        let carry_ui = !was_loading;
+        let previous_current = if carry_ui {
+            std::mem::take(&mut self.current)
+        } else {
+            String::new()
+        };
+        let previous_rail_filter = if carry_ui { self.rail_filter } else { None };
+        let previous_tab_memory = if carry_ui {
+            std::mem::take(&mut self.tab_memory)
+        } else {
+            HashMap::new()
+        };
+        let previous_search = if carry_ui {
+            std::mem::take(&mut self.search)
+        } else {
+            String::new()
+        };
+        let previous_selection = if carry_ui {
+            std::mem::take(&mut self.selection)
+        } else {
+            HashSet::new()
+        };
+        let previous_focus = if carry_ui { self.focus.take() } else { None };
+        let previous_last_click = if carry_ui {
+            self.last_click.take()
+        } else {
+            None
+        };
+        let previous_renaming = if carry_ui { self.renaming.take() } else { None };
+        let previous_modal = if carry_ui { self.modal.take() } else { None };
+        let previous_menu = if carry_ui { self.menu.take() } else { None };
+        let previous_drag = if carry_ui { self.drag.take() } else { None };
+        let previous_history = if carry_ui {
+            std::mem::take(&mut self.history)
+        } else {
+            Vec::new()
+        };
+        let previous_future = if carry_ui {
+            std::mem::take(&mut self.future)
+        } else {
+            Vec::new()
+        };
+        let previous_pending_sync = if carry_ui {
+            std::mem::take(&mut self.pending_sync)
+        } else {
+            Vec::new()
+        };
+        let previous_active_setup = if carry_ui {
+            self.active_setup_account.take()
+        } else {
+            None
+        };
+        let previous_backups = if carry_ui {
+            std::mem::take(&mut self.backups)
+        } else {
+            Vec::new()
+        };
+        let previous_backups_error = if carry_ui {
+            self.backups_error.take()
+        } else {
+            None
+        };
+        let previous_warnings_dismissed = if carry_ui {
+            self.warnings_dismissed
+        } else {
+            false
+        };
+        let previous_search_focused = if carry_ui { self.search_focused } else { false };
+        let live_connected = &self.live_connected;
+
+        let next_hints_epoch = self.hints_epoch.wrapping_add(1);
+        let mut next = Self::from_snapshot(snapshot);
+
+        for account in &mut next.accounts {
+            let Some(old) = self.accounts.iter_mut().find(|a| a.id() == account.id()) else {
+                continue;
+            };
+            if carry_ui {
+                account.view = old.view.clone();
+                account.expanded = old.expanded.clone();
+            }
+            if live_connected.contains(account.id()) || next.live_connected.contains(account.id()) {
+                if old.loaded.info.bookmarks_path == account.loaded.info.bookmarks_path {
+                    account.staged = old.staged.take();
+                    account.loaded.file = old.loaded.file.take();
+                    account.loaded.baseline_sha256 = old.loaded.baseline_sha256.take();
+                    account.sync_problem = old.sync_problem.take();
+                    account.edit_seq = old.edit_seq;
+                    account.in_flight = old.in_flight.take();
+                } else {
+                    account.sync_problem = Some("书签目录已更改，请重新连接扩展。".into());
+                }
+            }
+        }
+
+        next.theme = previous_theme;
+        next.density = previous_density;
+        next.lang = previous_lang;
+        next.hide_empty_accounts = previous_hide_empty;
+        next.sync_tick = previous_sync_tick;
+        next.fx_tick = previous_fx_tick;
+        next.hints_epoch = next_hints_epoch;
+        if carry_ui {
+            next.rail_filter = previous_rail_filter;
+            next.search = previous_search;
+            next.selection = previous_selection;
+            next.focus = previous_focus;
+            next.last_click = previous_last_click;
+            next.renaming = previous_renaming;
+            next.modal = previous_modal;
+            next.menu = previous_menu;
+            next.drag = previous_drag;
+            next.history = previous_history;
+            next.future = previous_future;
+            next.pending_sync = previous_pending_sync;
+            let active_exists = previous_active_setup
+                .as_deref()
+                .is_some_and(|id| next.accounts.iter().any(|a| a.id() == id));
+            next.active_setup_account = previous_active_setup.filter(|_| active_exists);
+            next.backups = previous_backups;
+            next.backups_error = previous_backups_error;
+            next.warnings_dismissed = previous_warnings_dismissed;
+            next.search_focused = previous_search_focused;
+            for (browser, id) in previous_tab_memory {
+                if next.accounts.iter().any(|a| a.id() == id) {
+                    next.tab_memory.insert(browser, id);
+                }
+            }
+            if !previous_current.is_empty()
+                && next.accounts.iter().any(|a| a.id() == previous_current)
+            {
+                next.current = previous_current;
+                next.ensure_view_valid();
+                next.ensure_expanded_for_view();
+                next.sync_tab_to_current();
+            } else if let Some(cur) = next.current_account() {
+                if next.rail_filter.is_some() {
+                    next.rail_filter = Some(cur.loaded.info.browser);
+                }
+            }
+        }
+        let count = next.accounts.len();
+        *self = next;
+        self.after_render_js(js_focus_root());
+        if was_denied && count > 0 {
+            self.show_toast(
+                self.lang.access_restored_toast(count),
+                ToastKind::Success,
+                None,
+            );
         }
     }
 
@@ -632,7 +714,9 @@ impl AppState {
             next.ensure_expanded_for_view();
             next.sync_tab_to_current();
         } else if let Some(cur) = next.current_account() {
-            next.rail_filter = cur.loaded.info.browser;
+            if previous_filter.is_some() {
+                next.rail_filter = Some(cur.loaded.info.browser);
+            }
         }
         let count = next.accounts.len();
         *self = next;
@@ -649,14 +733,6 @@ impl AppState {
     }
 
     // -- menu helpers ----------------------------------------------------------
-
-    pub fn open_new_menu(&mut self, x: f64, y: f64) {
-        self.menu = Some(MenuState {
-            kind: MenuKind::New,
-            x,
-            y,
-        });
-    }
 
     pub fn toggle_lang_menu(&mut self, x: f64, y: f64) {
         if matches!(

@@ -26,6 +26,7 @@ mod menus;
 mod navigation;
 mod save;
 mod sync;
+mod topbar;
 mod transfer;
 mod workspace;
 
@@ -33,9 +34,10 @@ use confirm::{modal_confirm, modal_help};
 use dialogs::{modal_head, modal_layer};
 use keyboard::{key_shortcut, search_keydown};
 use menus::{menu_layer, toast_view};
-use navigation::{account_rail, empty_workspace, sidebar, topbar};
+use navigation::{account_rail, empty_workspace, sidebar};
 use save::{modal_backups, run_live_sync_batch};
 use sync::modal_sync;
+use topbar::topbar;
 use workspace::main_area;
 
 const CSS: &str = include_str!("../assets/main.css");
@@ -399,12 +401,12 @@ const COL_RESIZE_JS: &str = r#"
 
 #[component]
 pub fn App() -> Element {
-    let mut state = use_signal(AppState::load);
+    let mut state = use_signal(AppState::initial_loading);
     let mut last_fx = use_signal(|| 0u64);
     let mut last_sync_tick = use_signal(|| 0u64);
 
     // One-time DOM setup: restore theme/density/column widths from localStorage,
-    // focus root, and attach drag/resize shims.
+    // focus root, attach drag/resize shims, and trigger the async browser scan.
     use_effect(move || {
         document::eval("setTimeout(() => document.getElementById('app-root')?.focus({preventScroll:true}), 90);");
         document::eval(
@@ -435,6 +437,27 @@ pub fn App() -> Element {
                 }
             }
         });
+        spawn(async move {
+            // On macOS, let Cocoa finish activating the visible window before
+            // touching TCC-protected Chrome/Edge directories so any system
+            // consent dialog attaches cleanly on top.
+            #[cfg(target_os = "macos")]
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if let Ok(snapshot) = spawn_blocking(markbay_core::service::load_workspace).await {
+                let live_hints = {
+                    let mut s = state.write();
+                    s.apply_loaded_snapshot(snapshot);
+                    crate::live::hints_from_state(&s)
+                };
+                if crate::live::start_error().is_none() {
+                    let result =
+                        spawn_blocking(move || crate::live::refresh_accounts(live_hints)).await;
+                    if let Err(error) = result.map_err(|err| err.to_string()).and_then(|r| r) {
+                        state.write().show_toast(error, ToastKind::Error, None);
+                    }
+                }
+            }
+        });
     });
 
     // Run queued focus / scroll / clipboard scripts after the DOM patch.
@@ -460,15 +483,32 @@ pub fn App() -> Element {
         }
     });
 
-    // Background poll: live bridge connection status, remote browser edits & toast expiry.
+    // Background poll: live bridge connection status, profile probes, remote edits & toast expiry.
     use_future(move || async move {
         let mut last_hints_epoch = 0u64;
+        let mut poll_tick = 0u64;
         loop {
             let fast = {
                 let s = state.peek();
-                matches!(s.modal, Some(Modal::Sync | Modal::Copy(_)))
+                let active_pending = s
+                    .active_setup_account
+                    .as_deref()
+                    .is_some_and(|id| !s.live_connected.contains(id));
+                matches!(s.modal, Some(Modal::Sync | Modal::Copy(_))) || active_pending
             };
             tokio::time::sleep(Duration::from_millis(if fast { 450 } else { 1000 })).await;
+            poll_tick = poll_tick.wrapping_add(1);
+            let should_retry_access = {
+                let s = state.peek();
+                !s.loading && !s.access_denied.is_empty() && poll_tick.is_multiple_of(2)
+            };
+            if should_retry_access {
+                if let Ok(snapshot) = spawn_blocking(markbay_core::service::load_workspace).await {
+                    if state.peek().should_apply_access_recovery(&snapshot) {
+                        state.write().apply_loaded_snapshot(snapshot);
+                    }
+                }
+            }
             let hints_update = {
                 let s = state.peek();
                 if s.hints_epoch != last_hints_epoch {
@@ -487,24 +527,81 @@ pub fn App() -> Element {
                     }
                 }
             }
-            crate::live::poll_idle();
+            let probe_targets = {
+                let s = state.peek();
+                let modal_open = matches!(s.modal, Some(Modal::Sync | Modal::Copy(_)));
+                if modal_open && poll_tick.is_multiple_of(8) {
+                    Some((s.probe_targets(), s.data_dir.clone()))
+                } else if poll_tick.is_multiple_of(2) {
+                    s.active_setup_account
+                        .as_deref()
+                        .filter(|id| !s.live_connected.contains(*id))
+                        .and_then(|id| s.probe_target(id))
+                        .map(|target| (vec![target], s.data_dir.clone()))
+                } else {
+                    None
+                }
+            };
+            let refreshed_probes = if let Some((targets, data_dir)) = probe_targets {
+                spawn_blocking(move || {
+                    crate::live::probe_all_accounts(
+                        targets
+                            .iter()
+                            .map(|(id, path)| (id.as_str(), path.as_path())),
+                        &data_dir,
+                    )
+                })
+                .await
+                .ok()
+            } else {
+                None
+            };
             let connected = crate::live::connected_accounts();
+            let outdated = crate::live::outdated_accounts();
             let live_error = crate::live::start_error();
             let remote_updates = crate::live::drain_remote_updates(&state.peek());
-            let (need_toast, need_live) = {
+            let (need_toast, need_live, need_probes, newly_outdated) = {
                 let s = state.peek();
+                let newly_outdated = outdated
+                    .iter()
+                    .find(|id| {
+                        !s.bridge_outdated.contains(*id)
+                            && s.accounts.iter().any(|a| a.id() == id.as_str())
+                    })
+                    .cloned();
                 (
                     s.toast_expires
                         .map(|expires| Instant::now() >= expires)
                         .unwrap_or(false),
-                    s.live_connected != connected || s.live_error != live_error,
+                    s.live_connected != connected
+                        || s.live_error != live_error
+                        || s.bridge_outdated != outdated,
+                    refreshed_probes.as_ref().is_some_and(|next| {
+                        next.iter()
+                            .any(|(id, probe)| s.bridge_probes.get(id) != Some(probe))
+                    }),
+                    newly_outdated,
                 )
             };
-            if need_toast || need_live || !remote_updates.is_empty() {
+            if need_toast || need_live || need_probes || !remote_updates.is_empty() {
                 let mut s = state.write();
                 if need_live {
                     s.live_connected = connected;
                     s.live_error = live_error;
+                    s.bridge_outdated = outdated;
+                    if let Some(account_id) = newly_outdated {
+                        let message = crate::i18n::tr(s.lang).bridge_outdated_toast;
+                        s.show_toast(
+                            message,
+                            ToastKind::Error,
+                            Some(ToastAction::SetupAccount(account_id)),
+                        );
+                    }
+                }
+                if let Some(next_probes) = refreshed_probes {
+                    if need_probes {
+                        s.bridge_probes.extend(next_probes);
+                    }
                 }
                 for (account_id, scopes) in remote_updates {
                     s.apply_remote_snapshot(&account_id, &scopes);

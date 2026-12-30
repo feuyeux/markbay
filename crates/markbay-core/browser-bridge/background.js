@@ -1,8 +1,9 @@
 "use strict";
 
-importScripts("bookmarks.js");
+importScripts("version.js", "bookmarks.js");
 
 const INSTANCE_KEY = "markbayInstanceId";
+const RELOADED_HASH_KEY = "markbayReloadedHash";
 const ALARM_NAME = "markbay-keepalive";
 const BROWSER_NAME = navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome";
 
@@ -78,6 +79,27 @@ function clearHeartbeat() {
   }
 }
 
+async function maybeAutoReload(expectedHash) {
+  if (
+    typeof expectedHash !== "string" ||
+    !expectedHash.length ||
+    typeof BUNDLE_HASH !== "string" ||
+    expectedHash === BUNDLE_HASH
+  ) {
+    return false;
+  }
+  const store = chrome.storage.session ?? chrome.storage.local;
+  try {
+    const prev = await store.get(RELOADED_HASH_KEY);
+    if (prev?.[RELOADED_HASH_KEY] === expectedHash) {
+      return false;
+    }
+    await store.set({ [RELOADED_HASH_KEY]: expectedHash });
+  } catch {}
+  chrome.runtime.reload();
+  return true;
+}
+
 async function handleServerMessage(raw) {
   let msg;
   try {
@@ -89,6 +111,11 @@ async function handleServerMessage(raw) {
 
   if (msg.type === "ping") {
     sendJson({ type: "pong" });
+    return;
+  }
+
+  if (msg.type === "reload") {
+    await maybeAutoReload(msg.bundleHash);
     return;
   }
 
@@ -158,6 +185,10 @@ async function ensureConnected() {
       connecting = false;
       return;
     }
+    if (await maybeAutoReload(cfg.bundleHash)) {
+      connecting = false;
+      return;
+    }
     const instanceId = await getInstanceId();
     const scopes = serializeAllScopes(await readScopes());
     const socket = new WebSocket(`ws://127.0.0.1:${cfg.port}/ws`);
@@ -173,6 +204,7 @@ async function ensureConnected() {
         token: cfg.token,
         browser: BROWSER_NAME,
         instanceId,
+        bundleHash: BUNDLE_HASH,
         scopes,
       });
       lastReportedScopes = JSON.stringify(scopes);

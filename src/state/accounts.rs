@@ -15,13 +15,8 @@ impl AppState {
         self.accounts.iter().position(|a| a.id() == id)
     }
 
-    pub fn is_account_editable(&self, account: &AccountState) -> bool {
-        account.editable()
-    }
-
     pub fn current_editable(&self) -> bool {
-        self.current_account()
-            .is_some_and(|a| self.is_account_editable(a))
+        self.current_account().is_some_and(AccountState::editable)
     }
 
     pub fn is_syncing(&self) -> bool {
@@ -38,7 +33,10 @@ impl AppState {
     pub fn rail_visible_accounts(&self) -> Vec<&AccountState> {
         self.accounts
             .iter()
-            .filter(|a| a.loaded.info.browser == self.rail_filter)
+            .filter(|a| {
+                self.rail_filter
+                    .is_none_or(|browser| a.loaded.info.browser == browser)
+            })
             .filter(|a| !self.hide_empty_accounts || a.link_count() > 0 || a.id() == self.current)
             .collect()
     }
@@ -243,20 +241,29 @@ impl AppState {
             .map(|a| a.loaded.info.browser)
         {
             self.tab_memory.insert(browser, self.current.clone());
-            self.rail_filter = browser;
+            if self.rail_filter.is_some() {
+                self.rail_filter = Some(browser);
+            }
         }
     }
 
-    pub fn set_rail_filter(&mut self, browser: Browser) {
-        if self.rail_filter == browser
-            || !self
+    pub fn set_rail_filter(&mut self, filter: Option<Browser>) {
+        if self.rail_filter == filter {
+            return;
+        }
+        if let Some(browser) = filter {
+            if !self
                 .accounts
                 .iter()
                 .any(|a| a.loaded.info.browser == browser)
-        {
-            return;
+            {
+                return;
+            }
         }
-        self.rail_filter = browser;
+        self.rail_filter = filter;
+        let Some(browser) = filter else {
+            return;
+        };
         let cur_matches = self
             .current_account()
             .map(|a| a.loaded.info.browser == browser)
@@ -289,20 +296,15 @@ impl AppState {
             return;
         };
         self.tab_memory.insert(browser, id.to_string());
-        self.rail_filter = browser;
+        if self.rail_filter.is_some() {
+            self.rail_filter = Some(browser);
+        }
         if id == self.current {
             return;
         }
         self.current = id.to_string();
-        self.search.clear();
-        self.selection.clear();
-        self.focus = None;
-        self.last_click = None;
-        self.renaming = None;
-        self.menu = None;
-        self.drag = None;
+        self.reset_for_view_change();
         self.modal = None;
-        self.close_toast();
         self.ensure_view_valid();
         self.ensure_expanded_for_view();
         self.after_render_js(js_scroll_top());
@@ -310,13 +312,23 @@ impl AppState {
 
     fn reset_for_view_change(&mut self) {
         self.search.clear();
+        self.reset_row_interactions();
+        self.close_toast();
+    }
+
+    pub(super) fn reset_row_interactions(&mut self) {
         self.selection.clear();
         self.focus = None;
         self.last_click = None;
         self.renaming = None;
         self.menu = None;
         self.drag = None;
-        self.close_toast();
+        if matches!(
+            self.modal,
+            Some(Modal::Move(_) | Modal::EditBookmark(_) | Modal::NewBookmark(_))
+        ) {
+            self.modal = None;
+        }
     }
 
     pub fn navigate_smart(&mut self, view: View) {

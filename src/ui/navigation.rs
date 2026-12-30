@@ -6,134 +6,95 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Top Command Bar
-// ---------------------------------------------------------------------------
-
-fn brand() -> Element {
-    rsx! {
-        div { class: "brand", title: "MarkBay", aria_label: "MarkBay",
-            div { class: "brand-mark", {icon("brand", "")} }
-        }
-    }
-}
-
-pub(super) fn topbar(st: &AppState, mut state: Signal<AppState>) -> Element {
-    let lang = st.lang;
-    let t = tr(lang);
-    let syncing = st.is_syncing();
-
-    let has_search = !st.search.is_empty();
-    let scope_chip = st
-        .current_account()
-        .map(|a| (a.loaded.info.browser, a.display_name()));
-
-    let lang_menu_open = matches!(st.menu.as_ref().map(|m| &m.kind), Some(MenuKind::Language));
-    let lang_cls = if lang_menu_open {
-        "lang-btn open"
-    } else {
-        "lang-btn"
-    };
-    let more_menu_open = matches!(st.menu.as_ref().map(|m| &m.kind), Some(MenuKind::TopMore));
-    let more_cls = if more_menu_open {
-        "icon-btn subtle open"
-    } else {
-        "icon-btn subtle"
-    };
-
-    rsx! {
-        header { class: "topbar",
-            {brand()}
-
-            div { class: "searchbox", id: "search-box",
-                {icon("search", "search-icon")}
-                if let Some((browser, name)) = scope_chip {
-                    button {
-                        class: "search-scope",
-                        r#type: "button",
-                        title: "{t.switch_account} (Ctrl+J)",
-                        onclick: move |evt: MouseEvent| {
-                            evt.stop_propagation();
-                            state.write().open_account_switcher();
-                        },
-                        {browser_icon(browser, "xs")}
-                        span { class: "search-scope-name", "{name}" }
-                    }
-                }
-                input {
-                    id: "search-input",
-                    r#type: "text",
-                    placeholder: "{t.search_placeholder}",
-                    aria_label: "{t.search_aria}",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    value: "{st.search}",
-                    oninput: move |evt: FormEvent| state.write().set_search(evt.value()),
-                    onfocus: move |_| { state.write().search_focused = true; },
-                    onblur: move |_| { state.write().search_focused = false; },
-                    onkeydown: move |evt: KeyboardEvent| search_keydown(state, evt),
-                }
-                if has_search {
-                    button {
-                        class: "search-clear",
-                        r#type: "button",
-                        aria_label: "{t.clear_search}",
-                        title: "{t.clear_search} (Esc)",
-                        onclick: move |evt: MouseEvent| {
-                            evt.stop_propagation();
-                            state.write().clear_search();
-                        },
-                        {icon("close", "xs")}
-                    }
-                } else {
-                    kbd { class: "search-kbd", "Ctrl K" }
-                }
-            }
-
-            div { class: "top-actions",
-                if syncing {
-                    span { class: "live-pill on",
-                        {icon("cloud", "xs")}
-                        span { "{t.live_syncing}" }
-                    }
-                }
-
-                button {
-                    class: "{lang_cls}",
-                    r#type: "button",
-                    aria_label: "{t.language}",
-                    title: "{t.language}",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        let p = evt.client_coordinates();
-                        state.write().toggle_lang_menu(p.x - 130.0, 52.0);
-                    },
-                    {icon("globe", "xs")}
-                    span { "{lang.short_label()}" }
-                }
-
-                button {
-                    class: "{more_cls}",
-                    r#type: "button",
-                    aria_label: "{t.more_menu}",
-                    title: "{t.more_menu}",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        let p = evt.client_coordinates();
-                        state.write().toggle_top_more_menu(p.x - 180.0, 52.0);
-                    },
-                    {icon("more", "sm")}
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Empty / no-account workspace
 // ---------------------------------------------------------------------------
 
+fn reveal_current_app_bundle() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let target = exe
+            .ancestors()
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("app"))
+            .unwrap_or(exe.as_path());
+        std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|err| format!("无法在访达中显示应用：{err}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+pub(super) fn access_notice(st: &AppState, mut state: Signal<AppState>) -> Element {
+    let t = tr(st.lang);
+    let names = st
+        .access_denied
+        .iter()
+        .map(|browser| browser.label())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    rsx! {
+        div { class: "empty-ws-warnings",
+            div { class: "empty-ws-warning", {icon("info", "sm")} span { "{names}" } }
+            if cfg!(target_os = "macos") {
+                p { "{t.mac_access_help}" }
+                div { class: "empty-ws-access-actions",
+                    button { class: "btn soft", r#type: "button",
+                        onclick: move |_| {
+                            if let Err(err) = open::that("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+                                state.write().show_toast(err.to_string(), ToastKind::Error, None);
+                            }
+                        },
+                        {icon("folder-open", "sm")} "{t.mac_access_settings}"
+                    }
+                    button { class: "btn", r#type: "button",
+                        onclick: move |_| {
+                            if let Err(err) = open::that("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                state.write().show_toast(err.to_string(), ToastKind::Error, None);
+                            }
+                        },
+                        {icon("shield", "sm")} "{t.mac_access_fda}"
+                    }
+                    button { class: "btn", r#type: "button",
+                        onclick: move |_| {
+                            if let Err(err) = reveal_current_app_bundle() {
+                                state.write().show_toast(err, ToastKind::Error, None);
+                            }
+                        },
+                        {icon("external", "sm")} "{t.mac_access_reveal_app}"
+                    }
+                }
+            } else {
+                p { "{t.generic_access_help}" }
+            }
+            div { class: "empty-ws-auto-note", "{t.access_auto_note}" }
+        }
+    }
+}
+
 pub(super) fn empty_workspace(st: &AppState, mut state: Signal<AppState>) -> Element {
     let t = tr(st.lang);
+    if st.loading {
+        return rsx! {
+            div { class: "empty-workspace",
+                div { class: "empty-ws-card",
+                    div { class: "empty-ws-brand", title: "MarkBay", aria_label: "MarkBay",
+                        div { class: "brand-mark", {icon("brand", "")} }
+                    }
+                    div { class: "empty-ws-mark is-loading", {icon("refresh", "")} }
+                    h1 { "{t.loading_accounts_title}" }
+                    p { "{t.loading_accounts_body}" }
+                }
+            }
+        };
+    }
     let warning_els: Vec<Element> = st
         .warnings
         .iter()
@@ -150,8 +111,13 @@ pub(super) fn empty_workspace(st: &AppState, mut state: Signal<AppState>) -> Ele
                     div { class: "brand-mark", {icon("brand", "")} }
                 }
                 div { class: "empty-ws-mark", {icon("folder", "")} }
-                h1 { "{t.empty_ws_title}" }
-                p { "{t.empty_ws_body}" }
+                if st.access_denied.is_empty() {
+                    h1 { "{t.empty_ws_title}" }
+                    p { "{t.empty_ws_body}" }
+                } else {
+                    h1 { "{t.browser_access}" }
+                    {access_notice(st, state)}
+                }
                 if !warning_els.is_empty() {
                     div { class: "empty-ws-warnings",
                         for el in warning_els { {el} }
@@ -165,8 +131,10 @@ pub(super) fn empty_workspace(st: &AppState, mut state: Signal<AppState>) -> Ele
                         {icon("help", "sm")} "{t.help_shortcuts}"
                     }
                 }
-                div { class: "empty-ws-hint", "{t.empty_ws_hint}" }
-                div { class: "empty-ws-path", "{data_dir}" }
+                if st.access_denied.is_empty() {
+                    div { class: "empty-ws-hint", "{t.empty_ws_hint}" }
+                    div { class: "empty-ws-path", "{data_dir}" }
+                }
             }
         }
     }
@@ -192,6 +160,10 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
     let bcls = browser.as_str();
     let links = account.link_count();
     let is_empty_acct = links == 0;
+    let is_live = st.live_connected.contains(&id);
+    let needs_live = account.needs_live_bridge();
+    let is_drop_hover =
+        st.drag.as_ref().and_then(|d| d.hover_account.as_deref()) == Some(id.as_str());
     let lang = st.lang;
     let title = format!(
         "{} · {} · {}",
@@ -207,7 +179,13 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
     if is_empty_acct {
         cls.push_str(" is-empty");
     }
+    if is_drop_hover {
+        cls.push_str(" drop-target");
+    }
     let id_click = id.clone();
+    let id_over = id.clone();
+    let id_leave = id.clone();
+    let id_drop = id;
 
     rsx! {
         button {
@@ -216,19 +194,38 @@ fn rail_item(st: &AppState, mut state: Signal<AppState>, account: &AccountState)
             aria_label: "{aria}",
             title: "{title}",
             onclick: move |_| state.write().switch_account(&id_click),
+            ondragover: move |evt: DragEvent| {
+                if state.write().drag_over_account(&id_over) {
+                    evt.prevent_default();
+                }
+            },
+            ondragleave: move |_| { state.write().drag_leave_account(&id_leave); },
+            ondrop: move |evt: DragEvent| {
+                evt.prevent_default();
+                state.write().drop_on_account(&id_drop);
+            },
             span { class: "rail-active-pill" }
             span { class: "rail-avatar", style: "background:{color}",
                 {avatar_face(avatar_src, &initial)}
                 span { class: "rail-browser-emblem {bcls}",
                     {browser_icon(browser, "xxs")}
                 }
+                if is_live {
+                    span { class: "rail-status-dot ok", title: "{tr(lang).live_sync}" }
+                } else if needs_live {
+                    span { class: "rail-status-dot warn" }
+                }
             }
-            span { class: "rail-name", "{name}" }
+            div { class: "rail-text",
+                span { class: "rail-name", "{name}" }
+                span { class: "rail-count", "{links}" }
+            }
         }
     }
 }
 
 pub(super) fn account_rail(st: &AppState, mut state: Signal<AppState>) -> Element {
+    let total_count = st.accounts.len();
     let chrome_count = st
         .accounts
         .iter()
@@ -245,14 +242,20 @@ pub(super) fn account_rail(st: &AppState, mut state: Signal<AppState>) -> Elemen
     let is_empty = visible.is_empty();
     let empty_count = st.empty_account_count();
     let hide_empty = st.hide_empty_accounts;
+    let is_dragging = st.drag.is_some();
 
     let t = tr(st.lang);
-    let chr_cls = if st.rail_filter == Browser::Chrome {
+    let all_cls = if st.rail_filter.is_none() {
         "rail-seg-btn active"
     } else {
         "rail-seg-btn"
     };
-    let edg_cls = if st.rail_filter == Browser::Edge {
+    let chr_cls = if st.rail_filter == Some(Browser::Chrome) {
+        "rail-seg-btn active"
+    } else {
+        "rail-seg-btn"
+    };
+    let edg_cls = if st.rail_filter == Some(Browser::Edge) {
         "rail-seg-btn active"
     } else {
         "rail-seg-btn"
@@ -261,24 +264,41 @@ pub(super) fn account_rail(st: &AppState, mut state: Signal<AppState>) -> Elemen
     rsx! {
         aside { class: "account-rail", aria_label: "{t.bookmarks}",
             div { class: "rail-filter-bar", role: "tablist", aria_label: "{t.switch_account}",
+                if chrome_count > 0 && edge_count > 0 {
+                    button {
+                        class: "{all_cls}", r#type: "button", role: "tab",
+                        aria_selected: if st.rail_filter.is_none() { "true" } else { "false" },
+                        title: format!("{} ({total_count})", t.all),
+                        onclick: move |_| state.write().set_rail_filter(None),
+                        span { class: "rail-seg-label", "{t.all}" }
+                    }
+                }
                 button {
                     class: "{chr_cls}", r#type: "button", role: "tab",
-                    aria_selected: if st.rail_filter == Browser::Chrome { "true" } else { "false" },
+                    aria_selected: if st.rail_filter == Some(Browser::Chrome) { "true" } else { "false" },
                     disabled: chrome_count == 0,
                     title: format!("Chrome ({chrome_count})"),
-                    onclick: move |_| state.write().set_rail_filter(Browser::Chrome),
+                    onclick: move |_| state.write().set_rail_filter(Some(Browser::Chrome)),
                     {browser_icon(Browser::Chrome, "xs")}
-                    span { class: "rail-seg-label", "Chrome" }
+                    if chrome_count == 0 || edge_count == 0 {
+                        span { class: "rail-seg-label", "Chrome" }
+                    }
                 }
                 button {
                     class: "{edg_cls}", r#type: "button", role: "tab",
-                    aria_selected: if st.rail_filter == Browser::Edge { "true" } else { "false" },
+                    aria_selected: if st.rail_filter == Some(Browser::Edge) { "true" } else { "false" },
                     disabled: edge_count == 0,
                     title: format!("Edge ({edge_count})"),
-                    onclick: move |_| state.write().set_rail_filter(Browser::Edge),
+                    onclick: move |_| state.write().set_rail_filter(Some(Browser::Edge)),
                     {browser_icon(Browser::Edge, "xs")}
-                    span { class: "rail-seg-label", "Edge" }
+                    if chrome_count == 0 || edge_count == 0 {
+                        span { class: "rail-seg-label", "Edge" }
+                    }
                 }
+            }
+
+            if is_dragging {
+                div { class: "rail-drop-hint", "{t.rail_drop_hint}" }
             }
 
             div { class: "rail-scroll",
@@ -393,7 +413,10 @@ fn side_row_view(
     let id_ctx = id.clone();
     let id_over = id.clone();
     let id_leave = id.clone();
+    let id_add = id.clone();
     let id_drop = id;
+    let editable = account.editable();
+    let add_title = tr(st.lang).new_bm_here;
     let chev_cls = if side.expanded {
         "side-chev open"
     } else {
@@ -454,6 +477,19 @@ fn side_row_view(
                     span { class: "side-count zero", "空" }
                 }
             }
+            if editable {
+                button {
+                    class: "side-row-add",
+                    r#type: "button",
+                    title: "{add_title}",
+                    aria_label: "{add_title}",
+                    onclick: move |evt: MouseEvent| {
+                        evt.stop_propagation();
+                        state.write().open_new_bookmark_in(&id_add);
+                    },
+                    {icon("plus", "xxs")}
+                }
+            }
         }
     }
 }
@@ -486,7 +522,7 @@ pub(super) fn sidebar(st: &AppState, mut state: Signal<AppState>, data: &ListDat
         .as_ref()
         .map(|avatar| avatar.data_url.clone());
     let browser = account.loaded.info.browser;
-    let editable = st.is_account_editable(account);
+    let editable = account.editable();
 
     let tree: Vec<SideRow> = index
         .map(|idx| side_rows(idx, &account.expanded))
@@ -548,12 +584,30 @@ pub(super) fn sidebar(st: &AppState, mut state: Signal<AppState>, data: &ListDat
                     span { "{folder_label}" }
                 }
                 if account.needs_live_bridge() && !st.live_connected.contains(account.id()) {
-                    button {
-                        class: "sync-live-badge offline", r#type: "button",
-                        title: "{t.bridge_setup}",
-                        onclick: move |_| state.write().open_sync_modal(),
-                        {icon("warning", "xxs")}
-                        "{t.live_disconnected}"
+                    {
+                        use markbay_core::bridge_setup::ProfileExtensionState;
+                        let probe = st.bridge_probe(account.id());
+                        let cid = account.id().to_owned();
+                        let (btn_cls, btn_ic, btn_label) = match probe.extension {
+                            ProfileExtensionState::Installed => {
+                                ("sync-live-action ready", "power", t.bridge_sidebar_connect)
+                            }
+                            ProfileExtensionState::Disabled => {
+                                ("sync-live-action warn", "warning", t.bridge_sidebar_enable)
+                            }
+                            ProfileExtensionState::NotInstalled
+                            | ProfileExtensionState::PathMismatch => {
+                                ("sync-live-action", "sparkles", t.bridge_sidebar_install)
+                            }
+                        };
+                        rsx! {
+                            button {
+                                class: "{btn_cls}", r#type: "button",
+                                onclick: move |_| state.write().connect_or_install_bridge(&cid),
+                                {icon(btn_ic, "xxs")}
+                                span { "{btn_label}" }
+                            }
+                        }
                     }
                 }
                 {transfer::cross_browser_button(st, state)}
@@ -591,7 +645,7 @@ pub(super) fn sidebar(st: &AppState, mut state: Signal<AppState>, data: &ListDat
                     button {
                         class: "foot-btn", r#type: "button",
                         title: "{t.copy_modal_sub}",
-                        onclick: move |_| state.write().open_account_copy(),
+                        onclick: move |_| state.write().open_copy_dialog(),
                         {icon("copy", "sm")}
                         span { "{t.copy_all}" }
                     }

@@ -14,14 +14,16 @@ impl AppState {
         }
     }
 
-    pub(super) fn snap_at(&self, i: usize) -> Option<AcctSnap> {
-        let account = self.accounts.get(i)?;
-        Some(AcctSnap {
-            file: account.staged.clone()?,
-        })
+    pub(super) fn snap_at(&self, i: usize) -> Option<Arc<BookmarksFile>> {
+        self.accounts.get(i)?.staged.clone()
     }
 
-    pub(super) fn push_history(&mut self, snapshots: Vec<(String, AcctSnap)>) {
+    pub(super) fn record_edit(&mut self, i: usize, before: Arc<BookmarksFile>) {
+        self.push_history(vec![(self.accounts[i].id().to_owned(), before)]);
+        self.queue_live_sync(i, BackupPolicy::Throttled);
+    }
+
+    pub(super) fn push_history(&mut self, snapshots: Vec<(String, Arc<BookmarksFile>)>) {
         self.history.push(HistEntry { snapshots });
         if self.history.len() > 40 {
             self.history.remove(0);
@@ -29,25 +31,48 @@ impl AppState {
         self.future.clear();
     }
 
-    // The displaced tree is exactly the snapshot needed for the reverse operation.
-    fn swap_snapshots(&mut self, entry: &mut HistEntry) -> Vec<usize> {
-        let mut touched = Vec::new();
-        for (id, snap) in &mut entry.snapshots {
-            if let Some(i) = self.account_idx(id) {
-                if !self.is_account_editable(&self.accounts[i]) {
-                    continue;
-                }
-                let account = &mut self.accounts[i];
-                if let Some(file) = &mut account.staged {
-                    std::mem::swap(file, &mut snap.file);
-                    touched.push(i);
-                }
-            }
-        }
-        touched
+    pub fn undo(&mut self) {
+        self.travel_history(HistoryDirection::Undo);
     }
 
-    fn after_time_travel(&mut self) {
+    pub fn redo(&mut self) {
+        self.travel_history(HistoryDirection::Redo);
+    }
+
+    fn travel_history(&mut self, direction: HistoryDirection) {
+        let (from, to) = match direction {
+            HistoryDirection::Undo => (&mut self.history, &mut self.future),
+            HistoryDirection::Redo => (&mut self.future, &mut self.history),
+        };
+        let Some(mut entry) = from.pop() else { return };
+        // Check every account before swapping any part of a batch.
+        let indices: Option<Vec<_>> = entry
+            .snapshots
+            .iter()
+            .map(|(id, _)| {
+                self.accounts
+                    .iter()
+                    .position(|a| a.id() == id && a.editable())
+            })
+            .collect();
+        let Some(indices) = indices else {
+            from.push(entry);
+            self.show_toast(
+                "涉及的账号暂无法编辑，请恢复同步后重试。",
+                ToastKind::Error,
+                None,
+            );
+            return;
+        };
+        for (&i, (_, snapshot)) in indices.iter().zip(&mut entry.snapshots) {
+            if let Some(file) = &mut self.accounts[i].staged {
+                std::mem::swap(file, snapshot);
+            }
+        }
+        to.push(entry);
+        for i in indices {
+            self.queue_live_sync(i, BackupPolicy::Throttled);
+        }
         self.renaming = None;
         self.menu = None;
         self.drag = None;
@@ -69,28 +94,9 @@ impl AppState {
         self.ensure_view_valid();
         self.after_render_js(js_scroll_top());
     }
+}
 
-    pub fn undo(&mut self) {
-        let Some(mut entry) = self.history.pop() else {
-            return;
-        };
-        let touched = self.swap_snapshots(&mut entry);
-        for i in touched {
-            self.queue_live_sync(i, BackupPolicy::Throttled);
-        }
-        self.future.push(entry);
-        self.after_time_travel();
-    }
-
-    pub fn redo(&mut self) {
-        let Some(mut entry) = self.future.pop() else {
-            return;
-        };
-        let touched = self.swap_snapshots(&mut entry);
-        for i in touched {
-            self.queue_live_sync(i, BackupPolicy::Throttled);
-        }
-        self.history.push(entry);
-        self.after_time_travel();
-    }
+enum HistoryDirection {
+    Undo,
+    Redo,
 }
