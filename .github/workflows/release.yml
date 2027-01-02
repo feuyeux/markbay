@@ -86,7 +86,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache Dioxus CLI
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/dioxus-cli-${{ steps.dx_version.outputs.version }}
           key: dioxus-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.dx_version.outputs.version }}
