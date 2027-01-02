@@ -7,7 +7,7 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the minimum supported Rust version
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
@@ -19,7 +19,7 @@ jobs:
   ohmyrust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run ohmyrust audit and receipt gate
         uses: agnogad/ohmyrust@v0.5.0
         with:
